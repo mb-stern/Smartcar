@@ -2,6 +2,8 @@
 
 class SmartcarVehicle extends IPSModuleStrict
 {
+    private const NOMINAL_BATTERY_CAPACITY_SIGNAL = 'tractionbattery-nominalcapacity';
+
     public function Create(): void
 {
     parent::Create();
@@ -477,6 +479,8 @@ class SmartcarVehicle extends IPSModuleStrict
             ]
         ];
 
+        $form['actions'][] = $this->BuildBatteryCapacityPanel();
+
         $webhookPanelItems = [];
 
         if (empty($webhookOverview['success'])) {
@@ -556,6 +560,190 @@ class SmartcarVehicle extends IPSModuleStrict
                 ];
 
         return json_encode($form, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+    }
+
+    private function BuildBatteryCapacityPanel(): array
+    {
+        $body = $this->ReadBatteryCapacitySignal();
+        $options = $this->BuildBatteryCapacityOptions($body);
+        $canChoose = count($options) > 2;
+        return [
+            'type' => 'ExpansionPanel',
+            'caption' => 'Batteriekapazität',
+            'items' => [
+                [
+                    'type' => 'Label',
+                    'name' => 'BatteryCapacityStatus',
+                    'caption' => $this->GetBatteryCapacityCaption($body, $canChoose)
+                ],
+                [
+                    'type' => 'Label',
+                    'caption' => 'Der Wert gilt für dieses Fahrzeug in allen verbundenen Smartcar-Anwendungen.'
+                ],
+                [
+                    'type' => 'Button',
+                    'caption' => 'Kapazitäten abrufen',
+                    'onClick' => 'echo SMCARV_RefreshBatteryCapacityOptions($id);'
+                ],
+                [
+                    'type' => 'Select',
+                    'name' => 'BatteryCapacityChoice',
+                    'caption' => 'Nominale Batteriekapazität',
+                    'options' => $options,
+                    'value' => '',
+                    'enabled' => $canChoose
+                ],
+                [
+                    'type' => 'Button',
+                    'name' => 'SetBatteryCapacityChoice',
+                    'caption' => 'Kapazität setzen',
+                    'enabled' => $canChoose,
+                    'onClick' => 'echo SMCARV_SetNominalBatteryCapacity($id, (float)$BatteryCapacityChoice);'
+                ],
+                [
+                    'type' => 'NumberSpinner',
+                    'name' => 'SimulatedBatteryCapacity',
+                    'caption' => 'Nominale Batteriekapazität des simulierten Fahrzeugs (kWh)',
+                    'minimum' => 10,
+                    'maximum' => 200,
+                    'digits' => 2,
+                    'value' => 75,
+                    'visible' => false
+                ],
+                [
+                    'type' => 'Button',
+                    'name' => 'SetSimulatedBatteryCapacity',
+                    'caption' => 'Kapazität setzen',
+                    'visible' => false,
+                    'onClick' => 'echo SMCARV_SetNominalBatteryCapacity($id, (float)$SimulatedBatteryCapacity);'
+                ]
+            ]
+        ];
+    }
+
+    public function RefreshBatteryCapacityOptions(): string
+    {
+        $refreshed = $this->FetchBatteryCapacitySignal();
+        $vehicle = $this->SendBatteryCapacityRequest('GetVehicle');
+        $simulated = !empty($vehicle['success'])
+            && ($vehicle['body']['data']['attributes']['mode'] ?? '') === 'simulated';
+        $this->UpdateFormField('BatteryCapacityChoice', 'visible', !$simulated);
+        $this->UpdateFormField('SetBatteryCapacityChoice', 'visible', !$simulated);
+        $this->UpdateFormField('SimulatedBatteryCapacity', 'visible', $simulated);
+        $this->UpdateFormField('SetSimulatedBatteryCapacity', 'visible', $simulated);
+        $this->UpdateBatteryCapacityForm($refreshed ? $this->ReadBatteryCapacitySignal() : []);
+
+        return $refreshed || $simulated ? '' : 'Die Batteriekapazitäten konnten nicht von Smartcar abgerufen werden.';
+    }
+
+    public function SetNominalBatteryCapacity(float $Capacity): string
+    {
+        if (!is_finite($Capacity) || $Capacity <= 0) {
+            return 'Wähle eine Batteriekapazität aus oder gib eine positive Zahl in kWh ein.';
+        }
+
+        $result = $this->SendBatteryCapacityRequest('SetNominalBatteryCapacity', ['Capacity' => $Capacity]);
+        if (empty($result['success']) || ($result['statusCode'] ?? 0) !== 201) {
+            $error = $result['body']['errors'][0] ?? [];
+            $detail = $error['detail'] ?? $error['code'] ?? $result['error'] ?? '';
+            return 'Die Batteriekapazität konnte nicht gesetzt werden.'
+                . (is_string($detail) && $detail !== '' ? ' ' . $detail : ' Details stehen im Debugprotokoll.');
+        }
+
+        $refreshed = $this->FetchBatteryCapacitySignal();
+        $body = $this->ReadBatteryCapacitySignal();
+        $this->UpdateBatteryCapacityForm($body);
+        if (!$refreshed || !is_numeric($body['capacity'] ?? null) || (float)$body['capacity'] !== $Capacity) {
+            return 'Smartcar hat die Batteriekapazität gespeichert. Das Signal zeigt den neuen Wert noch nicht an.';
+        }
+
+        return 'Smartcar meldet jetzt ' . str_replace('.', ',', (string)$Capacity) . ' kWh.';
+    }
+
+    private function SendBatteryCapacityRequest(string $command, array $parameters = []): array
+    {
+        $vehicleId = trim($this->ReadPropertyString('VehicleID'));
+        $userId = trim($this->ReadPropertyString('UserID'));
+        if (!$this->HasParentConnection() || $vehicleId === '' || $userId === '') {
+            return ['success' => false, 'error' => 'Die Smartcar-Verbindung oder Fahrzeugzuordnung fehlt.'];
+        }
+
+        try {
+            $response = $this->SendDataToParent(json_encode([
+                'DataID' => '{7C6B5A4F-3E2D-4C1B-9A8F-0E7D6C5B4A3F}',
+                'Command' => $command,
+                'VehicleID' => $vehicleId,
+                'UserID' => $userId
+            ] + $parameters, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+        } catch (Throwable $exception) {
+            $this->SendDebug('BatteryCapacity/' . $command, $exception->getMessage(), 0);
+            return ['success' => false, 'error' => 'Die Anfrage konnte nicht über den Smartcar-Splitter bestätigt werden.'];
+        }
+        $this->SendDebug('BatteryCapacity/' . $command, (string)$response, 0);
+        $decoded = json_decode((string)$response, true);
+        return is_array($decoded) ? $decoded : ['success' => false];
+    }
+
+    private function FetchBatteryCapacitySignal(): bool
+    {
+        try {
+            return $this->FetchSelectedSignals([self::NOMINAL_BATTERY_CAPACITY_SIGNAL]);
+        } catch (Throwable $exception) {
+            $this->SendDebug('BatteryCapacity/GetSignal', $exception->getMessage(), 0);
+            return false;
+        }
+    }
+
+    private function ReadBatteryCapacitySignal(): array
+    {
+        $cache = json_decode($this->ReadAttributeString('LastSuccessfulSignalPayloads'), true);
+        $body = $cache[self::NOMINAL_BATTERY_CAPACITY_SIGNAL]['body'] ?? [];
+        return is_array($body) ? $body : [];
+    }
+
+    private function BuildBatteryCapacityOptions(array $body): array
+    {
+        $options = [['caption' => 'Kapazität auswählen', 'value' => '']];
+        $capacities = $body['availableCapacities'] ?? [];
+        foreach (is_array($capacities) ? $capacities : [] as $entry) {
+            $capacity = $entry['capacity'] ?? null;
+            if (!is_numeric($capacity) || !is_finite((float)$capacity) || (float)$capacity <= 0) {
+                continue;
+            }
+
+            $value = (string)(float)$capacity;
+            $caption = str_replace('.', ',', $value) . ' kWh';
+            $description = $entry['description'] ?? '';
+            if (is_string($description) && $description !== '') {
+                $caption .= ' – ' . $description;
+            }
+            $options['capacity-' . $value] = ['caption' => $caption, 'value' => $value];
+        }
+
+        return array_values($options);
+    }
+
+    private function GetBatteryCapacityCaption(array $body, bool $canChoose): string
+    {
+        $capacity = $body['capacity'] ?? null;
+        $caption = is_numeric($capacity) && $capacity > 0
+            ? 'Smartcar meldet derzeit ' . str_replace('.', ',', (string)$capacity) . ' kWh.'
+            : 'Smartcar meldet noch keine nominale Batteriekapazität.';
+        if (!$canChoose) {
+            $caption .= ' Bei echten Fahrzeugen ist eine Auswahl ab zwei von Smartcar gemeldeten Kapazitäten möglich.';
+        }
+        return $caption;
+    }
+
+    private function UpdateBatteryCapacityForm(array $body): void
+    {
+        $options = $this->BuildBatteryCapacityOptions($body);
+        $canChoose = count($options) > 2;
+        $this->UpdateFormField('BatteryCapacityChoice', 'options', json_encode($options, JSON_UNESCAPED_UNICODE));
+        $this->UpdateFormField('BatteryCapacityChoice', 'value', '');
+        $this->UpdateFormField('BatteryCapacityChoice', 'enabled', $canChoose);
+        $this->UpdateFormField('SetBatteryCapacityChoice', 'enabled', $canChoose);
+        $this->UpdateFormField('BatteryCapacityStatus', 'caption', $this->GetBatteryCapacityCaption($body, $canChoose));
     }
 
     private function GetWebhookOverviewFromParent(): array

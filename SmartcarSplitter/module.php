@@ -326,6 +326,16 @@ class SmartcarSplitter extends IPSModuleStrict
                     JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE
                 );
 
+            case 'SetNominalBatteryCapacity':
+                return json_encode(
+                    $this->ApiSetNominalBatteryCapacity(
+                        trim((string)($data['VehicleID'] ?? '')),
+                        trim((string)($data['UserID'] ?? '')),
+                        $data['Capacity'] ?? null
+                    ),
+                    JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE
+                );
+
             case 'Command':
                 return json_encode(
                     $this->ApiVehicleCommand(
@@ -580,6 +590,23 @@ class SmartcarSplitter extends IPSModuleStrict
             '/signals/' .
             rawurlencode($signalCode),
             null,
+            $userId
+        );
+    }
+
+    private function ApiSetNominalBatteryCapacity(string $vehicleId, string $userId, mixed $capacity): array
+    {
+        if ($vehicleId === '' || $userId === '') {
+            return ['success' => false, 'error' => 'Die Fahrzeug- oder Benutzerzuordnung fehlt.'];
+        }
+        if ((!is_int($capacity) && !is_float($capacity)) || !is_finite($capacity) || $capacity <= 0) {
+            return ['success' => false, 'error' => 'Die Batteriekapazität muss eine positive Zahl sein.'];
+        }
+
+        return $this->ApiRequest(
+            'POST',
+            '/vehicles/' . rawurlencode($vehicleId) . '/settings/tractionbattery-nominalcapacity',
+            ['data' => ['attributes' => ['capacity' => $capacity]]],
             $userId
         );
     }

@@ -50,6 +50,14 @@ Die Fahrzeugkonfiguration kann auch geöffnet werden, wenn der Splitter vorüber
 | **Vehicle Access synchronisieren** | Synchronisiert die zuvor unter Smartcar → Configuration → Vehicle Access geänderten Berechtigungen und aktualisiert die Fahrzeugverbindung. |
 | **Signale aus Vehicle Access abrufen** | Ruft die aktuell verfügbaren Signale über die Smartcar API ab und aktualisiert die Liste der verfügbaren Variablen. |
 
+### Nominale Batteriekapazität setzen
+
+Öffne die Konfiguration der Fahrzeuginstanz und dort **Aktionen → Batteriekapazität**. Der Bereich zeigt den letzten von Smartcar empfangenen Wert. Mit **Kapazitäten abrufen** holst du die aktuellen Werte und Auswahlmöglichkeiten. Wähle anschließend den passenden Wert und klicke auf **Kapazität setzen**.
+
+Smartcar erlaubt die Änderung bei echten Fahrzeugen, für die mindestens zwei Kapazitäten zur Auswahl stehen. Das gilt sowohl bei fehlender als auch bei bereits hinterlegter Kapazität. Simulierte Fahrzeuge akzeptieren Werte von 10 bis 200 kWh. Nach dem Setzen ruft das Modul das Signal erneut ab.
+
+Die Angabe steht für die nominale Bruttokapazität des Hochvoltakkus in kWh und gilt für das Fahrzeug in allen verbundenen Smartcar-Anwendungen. Sie ändert den Akkustand oder das Ladelimit nicht. [Smartcar-API-Dokumentation](https://smartcar.com/docs/api-reference/settings/overview)
+
 ### Auswahl der Variablen
 
 Erkannte Signal- und Steuervariablen sind standardmäßig aktiviert. Die Checkboxen bleiben auch bei neu erkannten Signalen und geänderter Sortierung der jeweiligen Variablenkennung zugeordnet.

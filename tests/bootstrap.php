@@ -19,7 +19,7 @@ function IPS_SetName(int $id, string $name): void { global $objects; $objects[$i
 function SMCARV_ProcessWebhookSignals(int $id, string $json): void { global $deliveries; $deliveries[]=$id; }
 class IPSModuleStrict {
     public int $InstanceID=20;
-    public array $properties=[], $attributes=[], $variables=[], $debug=[], $parentRequests=[];
+    public array $properties=[], $attributes=[], $variables=[], $debug=[], $parentRequests=[], $formFields=[];
     public mixed $parentResponse=null;
     public mixed $parentResponder=null;
     public function __construct() { static $nextInstanceID=20; $this->InstanceID=$nextInstanceID++; }
@@ -61,7 +61,7 @@ class IPSModuleStrict {
     public function RegisterVariableString(string $ident,string $name,string $profile='',int $position=0): void { $this->register($ident,$name,$profile,3,$position); }
     public function SetValue(string $ident,mixed $value): void { global $objects; $objects[$this->variables[$ident]]['value']=$value; }
     public function EnableAction(string $ident): void {}
-    public function UpdateFormField(string $name,string $key,string $value): void {}
+    public function UpdateFormField(string $name,string $key,mixed $value): void { $this->formFields[$name][$key]=$value; }
 }
 
 $profiles = [];

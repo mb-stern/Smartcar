@@ -732,4 +732,99 @@ rejects(fn()=>$v->RequestAction('CommandChargeScheduleWeekly','{'), 'Invalid UI 
 rejects(fn()=>$v->RequestAction('CommandChargeScheduleWorkweek','{"location":{"latitude":47,"longitude":8},"weekdays":{},"weekends":{}}'), 'Incomplete UI workweek rejected');
 rejects(fn()=>$v->RequestAction('CommandChargeScheduleDaily','{"location":{"latitude":"oops","longitude":8},"startTime":"08:00","stopTime":"10:00"}'), 'Invalid UI coordinates rejected');
 
+$v = vehicle();
+$s = splitter();
+$v->properties['Permissions'] = '["read_battery"]';
+$v->parentResponder = static fn(string $json): string => $s->ForwardData($json);
+$batterySignal = 'tractionbattery-nominalcapacity';
+$batteryOptions = [
+    ['capacity' => 66.5, 'description' => 'Standard'],
+    ['capacity' => 75, 'description' => 'Long Range']
+];
+$batterySignalReply = static fn(array $body): array => [
+    'statusCode' => 200,
+    'headers' => [],
+    'body' => json_encode(['data' => [
+        'id' => $batterySignal,
+        'attributes' => ['code' => $batterySignal, 'body' => $body, 'status' => ['value' => 'SUCCESS']]
+    ]])
+];
+$settingReply = static fn(float $capacity): array => [
+    'statusCode' => 201,
+    'headers' => [],
+    'body' => json_encode(['data' => [
+        'id' => $batterySignal,
+        'type' => 'vehicle-setting',
+        'attributes' => ['value' => ['capacity' => $capacity, 'unit' => 'kWh'], 'source' => 'APPLICATION']
+    ]])
+];
+
+signal($v, $batterySignal, ['capacity' => null, 'availableCapacities' => $batteryOptions]);
+$form = json_decode($v->GetConfigurationForm(), true, 512, JSON_THROW_ON_ERROR);
+$panel = array_values(array_filter($form['actions'], static fn(array $action): bool => ($action['caption'] ?? '') === 'Batteriekapazität'))[0];
+$fields = array_column($panel['items'], null, 'name');
+check(array_column($fields['BatteryCapacityChoice']['options'], 'value') === ['', '66.5', '75']
+    && $fields['BatteryCapacityChoice']['enabled'], 'Vehicle form offers live options even without a current capacity');
+check($fields['SetBatteryCapacityChoice']['onClick'] === 'echo SMCARV_SetNominalBatteryCapacity($id, (float)$BatteryCapacityChoice);'
+    && array_column($v->parentRequests, 'Command') === ['GetWebhookOverview'], 'Opening the form binds the action and uses cached capacity options');
+
+TestTransport::$requests = [];
+TestTransport::$replies = [
+    $settingReply(66.5),
+    $batterySignalReply(['capacity' => 66.5, 'source' => 'APPLICATION', 'availableCapacities' => $batteryOptions])
+];
+check($v->SetNominalBatteryCapacity(66.5) === 'Smartcar meldet jetzt 66,5 kWh.', 'Vehicle confirms the saved decimal capacity after reading the signal');
+check(value($v, 'BatteryCapacity') === 66.5 && value($v, 'BatteryCapacitySource') === 'APPLICATION', 'Readback updates the existing capacity and source variables');
+check(array_column(TestTransport::$requests, 'method') === ['POST', 'GET'], 'Setting sends one POST followed by the signal read');
+[$write, $read] = TestTransport::$requests;
+check($write['url'] === 'https://vehicle.api.smartcar.com/v3/vehicles/vehicle-test/settings/' . $batterySignal
+    && $read['url'] === 'https://vehicle.api.smartcar.com/v3/vehicles/vehicle-test/signals/' . $batterySignal, 'Setting and read use the documented V3 paths');
+check(in_array('sc-user-id: user-test', $write['headers'], true)
+    && in_array('Authorization: Bearer test-fixture-only', $write['headers'], true)
+    && json_decode($write['content'], true) === ['data' => ['attributes' => ['capacity' => 66.5]]], 'Setting passes the user header, token and numeric JSON to Smartcar');
+check(str_contains($v->formFields['BatteryCapacityStatus']['caption'], '66,5 kWh'), 'Successful readback updates the open configuration');
+
+TestTransport::$requests = [];
+TestTransport::$reply = ['statusCode' => 422, 'headers' => [], 'body' => json_encode([
+    'errors' => [['code' => 'SETTING_NOT_SUPPORTED', 'detail' => 'There are fewer than two available capacities.']]
+])];
+check(str_contains($v->SetNominalBatteryCapacity(75), 'fewer than two') && value($v, 'BatteryCapacity') === 66.5, 'Rejected change returns the Smartcar reason and preserves the current signal');
+check(array_column(TestTransport::$requests, 'method') === ['POST'], 'Rejected changes are not retried or read back');
+
+TestTransport::$requests = [];
+TestTransport::$replies = [$settingReply(75), null];
+check(str_contains($v->SetNominalBatteryCapacity(75), 'gespeichert') && value($v, 'BatteryCapacity') === 66.5,
+    'After a failed readback a successful write is reported without changing the cached signal');
+check(array_column(TestTransport::$requests, 'method') === ['POST', 'GET'], 'A readback failure never repeats the write');
+
+TestTransport::$requests = [];
+foreach ([0.0, -1.0, INF, NAN] as $invalidCapacity) {
+    check(str_contains($v->SetNominalBatteryCapacity($invalidCapacity), 'positive Zahl'), 'Invalid capacity is rejected locally');
+}
+$baseRequest = ['DataID' => '{7C6B5A4F-3E2D-4C1B-9A8F-0E7D6C5B4A3F}', 'Command' => 'SetNominalBatteryCapacity', 'VehicleID' => 'vehicle-test'];
+foreach ([['UserID' => 'user-test', 'Capacity' => '75'], ['UserID' => '', 'Capacity' => 75]] as $invalidRequest) {
+    $invalid = json_decode($s->ForwardData(json_encode($baseRequest + $invalidRequest)), true);
+    check(($invalid['success'] ?? true) === false, 'Splitter refuses invalid capacity or user ID');
+}
+check(TestTransport::$requests === [], 'Invalid settings never reach the provider');
+
+TestTransport::$replies = [
+    $batterySignalReply(['capacity' => 66.5, 'availableCapacities' => [['capacity' => 66.5]]]),
+    ['statusCode' => 200, 'headers' => [], 'body' => '{"data":{"attributes":{"mode":"live"}}}']
+];
+check($v->RefreshBatteryCapacityOptions() === '' && !$v->formFields['SetBatteryCapacityChoice']['enabled'],
+    'A live vehicle with a single option cannot submit a change through the form');
+check($v->formFields['BatteryCapacityChoice']['visible'] && !$v->formFields['SimulatedBatteryCapacity']['visible'],
+    'A live vehicle shows the selector');
+
+TestTransport::$replies = [
+    null,
+    ['statusCode' => 200, 'headers' => [], 'body' => '{"data":{"attributes":{"mode":"simulated"}}}']
+];
+check($v->RefreshBatteryCapacityOptions() === '' && $v->formFields['SimulatedBatteryCapacity']['visible']
+    && !$v->formFields['BatteryCapacityChoice']['visible'], 'The simulator accepts numeric input even without a list of options');
+TestTransport::$replies = [$settingReply(123.45), $batterySignalReply(['capacity' => 123.45, 'source' => 'APPLICATION'])];
+check($v->SetNominalBatteryCapacity(123.45) === 'Smartcar meldet jetzt 123,45 kWh.' && value($v, 'BatteryCapacity') === 123.45,
+    'A simulated capacity outside the cached list can be set and read back');
+
 echo "$checks checks passed; 93 official signal examples and 12 command contracts exercised. No live API calls.\n";
