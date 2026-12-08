@@ -632,6 +632,65 @@ foreach ([
     check(array_column(TestTransport::$requests, 'method') === ['POST'], 'No additional request after ' . $outcome);
 }
 
+$businessRuleError = [
+    'status' => '409',
+    'type' => 'VEHICLE_STATE',
+    'code' => 'OEM_BUSINESS_RULE_NOT_MET'
+];
+$rejectedCharge = ['statusCode' => 409, 'headers' => [], 'body' => json_encode(['errors' => [$businessRuleError]])];
+$legacyRejectedCharge = ['statusCode' => 409, 'headers' => [], 'body' => json_encode($businessRuleError)];
+$executionFailure = commandResponse(200, 'FAILURE', [], $requestMeta);
+$failureBody = json_decode($executionFailure['body'], true);
+$failureBody['data']['attributes']['status']['error'] = $businessRuleError;
+$executionFailure['body'] = json_encode($failureBody);
+$otherConflict = [
+    'statusCode' => 409,
+    'headers' => [],
+    'body' => json_encode(['errors' => [['code' => 'OPERATION_IN_PROGRESS']]])
+];
+
+foreach ([
+    'BMW start' => ['BMW', 'CommandChargeStart', [$rejectedCharge], true],
+    'MINI stop' => [' Mini ', 'CommandChargeStop', [$legacyRejectedCharge], true],
+    'async execution' => ['BMW', 'CommandChargeStop', [$pending, $executionFailure], true],
+    'cached make' => ['', 'CommandChargeStart', [$rejectedCharge], true],
+    'different make' => ['Volkswagen', 'CommandChargeStart', [$rejectedCharge], false],
+    'different command' => ['BMW', 'CommandChargePortOpen', [$rejectedCharge], false],
+    'different conflict' => ['BMW', 'CommandChargeStop', [$otherConflict], false],
+    'different HTTP status' => ['MINI', 'CommandChargeStop', [array_replace($rejectedCharge, ['statusCode' => 403])], false]
+] as $case => [$make, $ident, $replies, $expectsHint]) {
+    $v = vehicle();
+    $v->properties['Make'] = $make;
+    if ($case === 'cached make') {
+        signal($v, 'vehicleidentification-make', ['value' => 'MINI']);
+    }
+    invoke($v, 'ApplyVehicleAccessCommands');
+    $v->SetValue($ident, true);
+    $v->parentResponder = fn(string $json): string => $s->ForwardData($json);
+    TestTransport::$requests = [];
+    TestTransport::$replies = $replies;
+
+    $message = null;
+    try {
+        $v->RequestAction($ident, true);
+    } catch (RuntimeException $error) {
+        $message = $error->getMessage();
+    }
+    check(is_string($message) && str_contains($message, 'Lademodus „Optimiert“') === $expectsHint, 'Correct charge failure message: ' . $case);
+    check(value($v, $ident) === false, 'Failed action resets the switch: ' . $case);
+    check(count(array_filter(TestTransport::$requests, static fn(array $request): bool => $request['method'] === 'POST')) === 1,
+        'Failed action submits the command once: ' . $case);
+}
+$v = vehicle();
+$v->properties['Make'] = 'BMW';
+$v->parentResponder = fn(string $json): string => $s->ForwardData($json);
+TestTransport::$reply = $rejectedCharge;
+check($v->StartCharging() === false && $v->StopCharging() === false, 'Charging scripts retain the boolean failure result');
+TestTransport::$reply = commandResponse(200, 'SUCCESS');
+invoke($v, 'ApplyVehicleAccessCommands');
+$v->RequestAction('CommandChargeStart', true);
+check(value($v, 'CommandChargeStart') === false, 'Successful charging action resets the switch');
+
 $v = vehicle();
 $v->properties['Permissions'] = '[]';
 check($v->OpenChargePort() === false && $v->parentRequests === [], 'Missing permission prevents action');

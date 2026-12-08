@@ -95,19 +95,11 @@ class SmartcarVehicle extends IPSModuleStrict
     {
         switch ($Ident) {
             case 'CommandChargeStart':
-                if ((bool)$Value) {
-                    try {
-                        $this->RequireCommandSuccess($this->StartCharging());
-                    } finally {
-                        $this->SetValue($Ident, false);
-                    }
-                }
-                return;
-
             case 'CommandChargeStop':
                 if ((bool)$Value) {
+                    $command = $Ident === 'CommandChargeStart' ? 'charge-start' : 'charge-stop';
                     try {
-                        $this->RequireCommandSuccess($this->StopCharging());
+                        $this->RequireCommandSuccess($this->ExecuteVehicleCommand($command, showChargingModeHint: true));
                     } finally {
                         $this->SetValue($Ident, false);
                     }
@@ -2212,8 +2204,11 @@ class SmartcarVehicle extends IPSModuleStrict
         ];
     }
 
-    private function ExecuteVehicleCommand(string $command, array $params = []): bool
-    {
+    private function ExecuteVehicleCommand(
+        string $command,
+        array $params = [],
+        bool $showChargingModeHint = false
+    ): bool {
         if (!$this->HasParentConnection()) {
             $this->SendDebug('Command/Error', 'Kein Splitter/Parent verbunden.', 0);
             return false;
@@ -2267,7 +2262,15 @@ class SmartcarVehicle extends IPSModuleStrict
         $this->SendDebug('Command/Response/' . $command, (string)$result, 0);
 
         $decoded = json_decode((string)$result, true);
-        if (!is_array($decoded) || empty($decoded['success'])) {
+        if (!is_array($decoded)) {
+            return false;
+        }
+        if (empty($decoded['success'])) {
+            if ($showChargingModeHint && $this->ShouldShowOptimizedChargingHint($decoded)) {
+                throw new RuntimeException(
+                    'Smartcar hat den Ladebefehl abgelehnt (409). Prüfe in den Ladeeinstellungen des Fahrzeugs oder in der My BMW beziehungsweise MINI App, ob der Lademodus „Optimiert“ aktiviert ist.'
+                );
+            }
             return false;
         }
 
@@ -2277,6 +2280,34 @@ class SmartcarVehicle extends IPSModuleStrict
         $this->ApplyVehicleAccessCommands();
 
         return true;
+    }
+
+    private function ShouldShowOptimizedChargingHint(array $response): bool
+    {
+        $body = $response['body'] ?? [];
+        $errorCode = 'OEM_BUSINESS_RULE_NOT_MET';
+        $status = $body['data']['attributes']['status'] ?? [];
+        if (($status['value'] ?? null) === 'FAILURE') {
+            // An asynchronous execution reports the original HTTP status inside the result.
+            $error = $status['error'] ?? [];
+            $matches = in_array($error['status'] ?? null, ['409', 409], true)
+                && ($error['code'] ?? null) === $errorCode;
+        } else {
+            $matches = ($response['statusCode'] ?? null) === 409
+                && (($body['code'] ?? null) === $errorCode
+                    || in_array($errorCode, array_column((array)($body['errors'] ?? []), 'code'), true));
+        }
+        if (!$matches) {
+            return false;
+        }
+
+        $make = trim($this->ReadPropertyString('Make'));
+        if ($make === '') {
+            $cache = json_decode($this->ReadAttributeString('LastSuccessfulSignalPayloads'), true);
+            $make = $cache['vehicleidentification-make']['body']['value'] ?? '';
+        }
+
+        return is_string($make) && in_array(strtoupper(trim($make)), ['BMW', 'MINI'], true);
     }
 
     private function GetCommandDefinitions(): array
