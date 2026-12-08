@@ -78,6 +78,11 @@ Weitere Anleitungen:
 
 ## Versionen
 
+**4.11** – 08.12.2026
+
+- In der Fahrzeuginstanz unter **Aktionen → Batteriekapazität** lässt sich die nominale Batteriekapazität aus den von Smartcar gemeldeten Werten auswählen und setzen.
+- Bei BMW und MINI erscheint beim Starten oder Stoppen des Ladens ein Hinweis zum Lademodus **Optimiert**, wenn Smartcar `409 OEM_BUSINESS_RULE_NOT_MET` meldet.
+
 **4.10** – 24.11.2026
 
 - Bei Fahrzeugbefehlen und Ladeplänen mit `202 Accepted` fragt das Modul den Ausführungsstatus ab und meldet Erfolg erst nach bestätigtem `SUCCESS`. Der ursprüngliche Befehl wird dabei nur einmal gesendet.
