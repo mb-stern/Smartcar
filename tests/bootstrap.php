@@ -9,7 +9,12 @@ const VARIABLETYPE_STRING = 3;
 $objects = []; $instances = []; $deliveries = []; $nextObject = 10000;
 function IPS_GetInstance(int $id): array { global $instances; return $instances[$id] ?? ['ConnectionID'=>1]; }
 function IPS_GetInstanceListByModuleID(string $id): array { global $instances; return array_keys($instances); }
-function IPS_GetProperty(int $id, string $key): mixed { global $instances; return $instances[$id][$key] ?? ''; }
+function IPS_GetProperty(int $id, string $key): mixed { global $instances; return $instances[$id]['Properties'][$key] ?? $instances[$id][$key] ?? ''; }
+function IPS_SetProperty(int $id, string $key, mixed $value): void { global $instances; $instances[$id]['Properties'][$key] = $value; }
+function IPS_ApplyChanges(int $id): void { global $instances; $instances[$id]['applied'] = true; }
+function IPS_SemaphoreEnter(string $name, int $timeout): bool { return true; }
+function IPS_SemaphoreLeave(string $name): void {}
+function SMCARCFG_ReloadConfiguratorForm(int $id): void { global $instances; $instances[$id]['formReloaded'] = true; }
 function IPS_GetVariable(int $id): array { global $objects; return $objects[$id]; }
 function IPS_GetObject(int $id): array { global $objects; return $objects[$id]; }
 function IPS_GetChildrenIDs(int $id): array { global $objects; return array_keys(array_filter($objects, static fn($object) => ($object['ParentID'] ?? 0) === $id)); }
@@ -19,7 +24,7 @@ function IPS_SetName(int $id, string $name): void { global $objects; $objects[$i
 function SMCARV_ProcessWebhookSignals(int $id, string $json): void { global $deliveries; $deliveries[]=$id; }
 class IPSModuleStrict {
     public int $InstanceID=20;
-    public array $properties=[], $attributes=[], $variables=[], $debug=[], $parentRequests=[], $formFields=[];
+    public array $properties=[], $attributes=[], $variables=[], $debug=[], $parentRequests=[], $formFields=[], $timerIntervals=[];
     public mixed $parentResponse=null;
     public mixed $parentResponder=null;
     public function __construct() { static $nextInstanceID=20; $this->InstanceID=$nextInstanceID++; }
@@ -39,7 +44,7 @@ class IPSModuleStrict {
     public function WriteAttributeString(string $key,string $value): void { $this->attributes[$key]=$value; }
     public function WriteAttributeInteger(string $key,int $value): void { $this->attributes[$key]=$value; }
     public function RegisterTimer(string $key,int $time,string $script): void {}
-    public function SetTimerInterval(string $key,int $time): void {}
+    public function SetTimerInterval(string $key,int $time): void { $this->timerIntervals[$key] = $time; }
     public function SetStatus(int $status): void {}
     public function SendDebug(string $key,mixed $value,int $format): void { $this->debug[]=[$key,$value]; }
     public function SendDataToParent(string $json): string { $this->parentRequests[]=json_decode($json,true); return $this->parentResponder !== null ? ($this->parentResponder)($json) : json_encode($this->parentResponse); }
@@ -79,7 +84,7 @@ $source = file_get_contents(dirname(__DIR__) . '/SmartcarSplitter/module.php');
 $start = strpos($source, '    private function HttpRequestRaw(');
 $end = strpos($source, '    private function ExtractStatusCode(', $start);
 if ($start === false || $end === false) throw new RuntimeException('Mock transport boundary missing');
-$mock = '    private function HttpRequestRaw(string $context, string $method, string $url, array $headers, ?string $content=null, int $timeout=30, bool $followRedirects=true): ?array { return TestTransport::request($method,$url,$headers,$content,$timeout,$followRedirects); }' . "\n\n";
+$mock = '    private function HttpRequestRaw(string $context, string $method, string $url, array $headers, ?string $content=null, int $timeout=30, bool $followRedirects=false): ?array { return TestTransport::request($method,$url,$headers,$content,$timeout,$followRedirects); }' . "\n\n";
 eval(substr(substr_replace($source,$mock,$start,$end-$start),5));
 class TestTransport {
     public static array $requests=[];

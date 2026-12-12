@@ -268,13 +268,10 @@ class SmartcarConfigurator extends IPSModuleStrict
             $mode = 'live';
         }
 
-        $state = 'configurator_' . $mode . '_' . bin2hex(random_bytes(8));
-
         $result = $this->SendDataToParent(json_encode([
             'DataID' => self::DATA_ID,
             'Command' => 'BuildConnectURL',
-            'Mode' => $mode,
-            'State' => $state
+            'Mode' => $mode
         ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
 
         $decoded = json_decode((string)$result, true);

@@ -19,6 +19,7 @@ class SmartcarVehicle extends IPSModuleStrict
     $this->RegisterPropertyString('Permissions', '[]');
     $this->RegisterPropertyBoolean('ShowOEMUpdatedAtVariables', false);
     $this->RegisterPropertyString('VariableSelection', '[]');
+    $this->RegisterPropertyString('ChargePowerInputUnit', 'kW');
     $this->RegisterAttributeString('DiscoveredVariables', '{}');
     $this->RegisterAttributeString('SignalCompatibility', '{}');
     $this->RegisterAttributeString('LastSuccessfulSignalPayloads', '{}');
@@ -448,6 +449,15 @@ class SmartcarVehicle extends IPSModuleStrict
                     'caption' => 'OEM-Aktualisierungszeit je Signal als zusätzliche Variable anzeigen'
                 ],
                 [
+                    'type' => 'Select',
+                    'name' => 'ChargePowerInputUnit',
+                    'caption' => 'Einheit des Ladeleistungs-Rohwerts',
+                    'options' => [
+                        ['caption' => 'kW (bisherige Anzeige)', 'value' => 'kW'],
+                        ['caption' => 'W (in kW umrechnen)', 'value' => 'W']
+                    ]
+                ],
+                [
                     'type' => 'List',
                     'name' => 'VariableSelection',
                     'loadValuesFromConfiguration' => false,
@@ -536,7 +546,7 @@ class SmartcarVehicle extends IPSModuleStrict
                         ],
                         [
                             'type' => 'Button',
-                            'caption' => 'Übernehmen / neu laden',
+                            'caption' => 'Übernehmen / Signale abrufen',
                             'onClick' => '$rows = []; foreach ($WebhookSelection as $row) { $rows[] = $row; } echo SMCARV_ApplyWebhookSelection($id, json_encode($rows));'
                         ]
                     ],
@@ -764,7 +774,8 @@ class SmartcarVehicle extends IPSModuleStrict
             $result = $this->SendDataToParent(json_encode([
                 'DataID' => '{7C6B5A4F-3E2D-4C1B-9A8F-0E7D6C5B4A3F}',
                 'Command' => 'GetWebhookOverview',
-                'VehicleID' => $vehicleId
+                'VehicleID' => $vehicleId,
+                'UserID' => trim($this->ReadPropertyString('UserID'))
             ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
         } catch (Throwable $exception) {
             $this->SendDebug('WebhookOverview/Error', $exception->getMessage(), 0);
@@ -835,44 +846,28 @@ class SmartcarVehicle extends IPSModuleStrict
         $toUnsubscribe = array_diff_key($current, $desired);
         $hasChanges = !empty($toSubscribe) || !empty($toUnsubscribe);
 
-        $messages = [];
-
-        if ($hasChanges) {
-            foreach (array_keys($toUnsubscribe) as $webhookId) {
-                $result = $this->ExecuteWebhookManagementCommandRaw('UnsubscribeWebhook', $webhookId);
-                if (empty($result['success'])) {
-                    return 'Fehler beim Entfernen von Webhook ' . $webhookId . ': ' . (string)($result['error'] ?? 'Unbekannter Fehler');
-                }
-                $messages[] = 'entfernt';
-            }
-
-            foreach (array_keys($toSubscribe) as $webhookId) {
-                $result = $this->ExecuteWebhookManagementCommandRaw('SubscribeWebhook', $webhookId);
-                if (empty($result['success'])) {
-                    return 'Fehler beim Zuordnen von Webhook ' . $webhookId . ': ' . (string)($result['error'] ?? 'Unbekannter Fehler');
-                }
-                $messages[] = 'zugeordnet';
-            }
-        } else {
-            foreach (array_keys($desired) as $webhookId) {
-                $result = $this->ExecuteWebhookManagementCommandRaw('ReloadWebhook', $webhookId);
-                if (empty($result['success'])) {
-                    return 'Fehler beim Neu laden von Webhook ' . $webhookId . ': ' . (string)($result['error'] ?? 'Unbekannter Fehler');
-                }
-                $messages[] = 'neu geladen';
-            }
-
-            if (empty($desired)) {
-                return 'Keine Webhook-Zuordnung ausgewählt.';
+        foreach (array_keys($toSubscribe) as $webhookId) {
+            $result = $this->ExecuteWebhookManagementCommandRaw('SubscribeWebhook', $webhookId);
+            if (empty($result['success'])) {
+                return 'Fehler beim Zuordnen von Webhook ' . $webhookId . ': ' . (string)($result['error'] ?? 'Unbekannter Fehler');
             }
         }
-
+        foreach (array_keys($toUnsubscribe) as $webhookId) {
+            $result = $this->ExecuteWebhookManagementCommandRaw('UnsubscribeWebhook', $webhookId);
+            if (empty($result['success'])) {
+                return 'Fehler beim Entfernen von Webhook ' . $webhookId . ': ' . (string)($result['error'] ?? 'Unbekannter Fehler');
+            }
+        }
 
         if ($hasChanges) {
             return 'Webhook-Zuordnung wurde übernommen.';
         }
-
-        return 'Webhook wurde neu geladen.';
+        if ($desired === []) {
+            return 'Keine Webhook-Zuordnung ausgewählt.';
+        }
+        return $this->SyncVehicleAccessSignals()
+            ? 'Fahrzeugsignale wurden abgerufen.'
+            : 'Fahrzeugsignale konnten nicht abgerufen werden. Die Webhook-Zuordnung bleibt bestehen.';
     }
 
     private function ExecuteWebhookManagementCommandRaw(string $command, string $webhookId): array
@@ -915,7 +910,14 @@ class SmartcarVehicle extends IPSModuleStrict
 
     public function ReloadWebhook(string $webhookId): string
     {
-        return $this->ExecuteWebhookManagementCommand('ReloadWebhook', $webhookId, 'Webhook wurde neu zugeordnet; Smartcar startet die neue Subscription.');
+        $result = $this->ExecuteWebhookManagementCommandRaw('ReloadWebhook', $webhookId);
+        if (empty($result['success'])) {
+            return 'Fehler: ' . (string)($result['error'] ?? 'Webhook-Zuordnung konnte nicht bestätigt werden.');
+        }
+
+        return $this->SyncVehicleAccessSignals()
+            ? 'Webhook-Zuordnung ist aktiv. Fahrzeugsignale wurden abgerufen.'
+            : 'Webhook-Zuordnung ist aktiv. Fahrzeugsignale konnten nicht abgerufen werden.';
     }
 
     public function ReloadWebhookForm(): void
@@ -1025,7 +1027,7 @@ class SmartcarVehicle extends IPSModuleStrict
 
             $this->RememberSignalCompatibility($signalCode, $body, $status, $meta);
 
-            if ($verified && $this->HasMeaningfulSignalData($body)) {
+            if ($verified && $this->HasMeaningfulSignalData($body, $signalCode)) {
                 $successful[$signalCode] = $body;
             } else {
                 $error = is_array($status['error'] ?? null) ? $status['error'] : [];
@@ -1036,7 +1038,7 @@ class SmartcarVehicle extends IPSModuleStrict
                 ];
             }
 
-            if ($verified && $this->HasMeaningfulSignalData($body)) {
+            if ($verified && $this->HasMeaningfulSignalData($body, $signalCode)) {
                 $this->RememberSuccessfulSignal($signalCode, $body, $status, $meta);
             }
 
@@ -1133,7 +1135,7 @@ class SmartcarVehicle extends IPSModuleStrict
 
         $this->RememberSignalCompatibility($responseCode, $body, $status, $meta);
 
-        if (!$verified || !$this->HasMeaningfulSignalData($body)) {
+        if (!$verified || !$this->HasMeaningfulSignalData($body, $responseCode)) {
             $this->SendDebug('Signal/NoData/' . $responseCode, (string)$result, 0);
             return false;
         }
@@ -1219,6 +1221,9 @@ class SmartcarVehicle extends IPSModuleStrict
             }
 
             $meta = is_array($signal['meta'] ?? null) ? $signal['meta'] : [];
+            if (is_int($payload['meta']['sequence'] ?? null)) {
+                $meta['webhookSequence'] = $payload['meta']['sequence'];
+            }
             $body = is_array($signal['body'] ?? null) ? $signal['body'] : [];
             $status = is_array($signal['status'] ?? null) ? $signal['status'] : null;
 
@@ -1231,7 +1236,7 @@ class SmartcarVehicle extends IPSModuleStrict
 
             $this->RememberSignalCompatibility($signalCode, $body, $status, $meta);
 
-            if ($verified && $this->HasMeaningfulSignalData($body)) {
+            if ($verified && $this->HasMeaningfulSignalData($body, $signalCode)) {
                 $successful[$signalCode] = $body;
             } else {
                 $error = is_array($status['error'] ?? null) ? $status['error'] : [];
@@ -1242,7 +1247,7 @@ class SmartcarVehicle extends IPSModuleStrict
                 ];
             }
 
-            if ($verified && $this->HasMeaningfulSignalData($body)) {
+            if ($verified && $this->HasMeaningfulSignalData($body, $signalCode)) {
                 $this->RememberSuccessfulSignal($signalCode, $body, $status, $meta);
             }
 
@@ -1309,8 +1314,11 @@ class SmartcarVehicle extends IPSModuleStrict
         ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE), 0);
     }
 
-    private function HasMeaningfulSignalData(array $body): bool
+    private function HasMeaningfulSignalData(array $body, string $signalCode = ''): bool
     {
+        if ($signalCode === self::NOMINAL_BATTERY_CAPACITY_SIGNAL && array_key_exists('capacity', $body)) {
+            return true;
+        }
         foreach ($body as $value) {
             if ($value === null) {
                 continue;
@@ -1365,7 +1373,7 @@ class SmartcarVehicle extends IPSModuleStrict
             return false;
         }
 
-        if (!$this->HasMeaningfulSignalData($body)) {
+        if (!$this->HasMeaningfulSignalData($body, $code)) {
             if ($logStatus) {
                 $this->SendDebug(
                     'SignalData/' . $code,
@@ -1384,7 +1392,13 @@ class SmartcarVehicle extends IPSModuleStrict
             }
         }
 
-        if ($variablesWithData === [] && ($definition['known'] ?? true)) {
+        if ($code === self::NOMINAL_BATTERY_CAPACITY_SIGNAL && array_key_exists('capacity', $body)) {
+            $baseName = 'Batteriekapazität';
+            $name = $body['capacity'] === null ? $baseName . ' (kein aktueller Wert)' : $baseName;
+            $this->UpdateModuleManagedVariableName('BatteryCapacity', $baseName, $name);
+        }
+        if ($variablesWithData === [] && ($definition['known'] ?? true)
+            && !($code === self::NOMINAL_BATTERY_CAPACITY_SIGNAL && array_key_exists('capacity', $body))) {
             return false;
         }
 
@@ -1746,26 +1760,16 @@ class SmartcarVehicle extends IPSModuleStrict
             return 'Fehler: VehicleID fehlt.';
         }
 
-        $state = 'vehicle_access_sync_' . $vehicleId . '_' . bin2hex(random_bytes(8));
-
         $request = [
-            'DataID'  => '{7C6B5A4F-3E2D-4C1B-9A8F-0E7D6C5B4A3F}',
-            'Command' => 'BuildConnectURL',
-            'Mode'    => 'live',
-            'State'   => $state
+            'DataID' => '{7C6B5A4F-3E2D-4C1B-9A8F-0E7D6C5B4A3F}',
+            'Command' => 'BuildReauthURL',
+            'VehicleID' => $vehicleId
         ];
-
-        $this->SendDebug(
-            'Connect/RequestToSplitter',
-            json_encode($request, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
-            0
-        );
 
         $result = $this->SendDataToParent(
             json_encode($request, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)
         );
 
-        $this->SendDebug('Connect/SplitterResponse', (string)$result, 0);
 
         $decoded = json_decode((string)$result, true);
 
@@ -2103,7 +2107,9 @@ class SmartcarVehicle extends IPSModuleStrict
         }
         $this->WriteDiscoveredVariables($discovered);
 
-        if (!$found && ($definition['known'] ?? true)) {
+        $clearedCapacity = $code === self::NOMINAL_BATTERY_CAPACITY_SIGNAL
+            && array_key_exists('capacity', $body) && $body['capacity'] === null;
+        if (!$found && ($definition['known'] ?? true) && !$clearedCapacity) {
             return;
         }
         $cache = json_decode($this->ReadAttributeString('LastSuccessfulSignalPayloads'), true);
@@ -2114,7 +2120,13 @@ class SmartcarVehicle extends IPSModuleStrict
         if ($code === 'charge-timetocomplete' && !isset($body['unit'])) {
             unset($previousBody['unit']);
         }
-        $body = array_replace($previousBody, array_filter($body, static fn($value): bool => $value !== null));
+        if ($clearedCapacity) {
+            unset($previousBody['capacity'], $previousBody['source']);
+        }
+        // Retain the explicit null so restoring the cache also marks the value as unavailable.
+        $body = array_replace($previousBody, $clearedCapacity
+            ? $body
+            : array_filter($body, static fn($value): bool => $value !== null));
         $cache[$code] = ['body' => $body, 'status' => $status, 'meta' => $meta];
         $this->WriteAttributeString('LastSuccessfulSignalPayloads', json_encode($cache, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
     }
@@ -2223,7 +2235,7 @@ class SmartcarVehicle extends IPSModuleStrict
                 continue;
             }
             $body = is_array($payload['body'] ?? null) ? $payload['body'] : [];
-            if (!$this->HasMeaningfulSignalData($body)) {
+            if (!$this->HasMeaningfulSignalData($body, (string)$code)) {
                 continue;
             }
             $status = is_array($payload['status'] ?? null) ? $payload['status'] : null;
@@ -2711,7 +2723,20 @@ class SmartcarVehicle extends IPSModuleStrict
     {
         $incoming = $this->GetSignalOrderTimestamp($meta['oemUpdatedAt'] ?? null);
         $stored = json_decode($this->ReadAttributeString('LastOEMSignalTimes'), true);
-        return $incoming > 0 && is_array($stored) && $incoming < (float)($stored[$code] ?? 0);
+        $previousOEM = (float)($stored[$code] ?? 0);
+        if ($incoming > 0 && $previousOEM > 0 && $incoming !== $previousOEM) {
+            return $incoming < $previousOEM;
+        }
+
+        $cache = json_decode($this->ReadAttributeString('LastSuccessfulSignalPayloads'), true);
+        $previous = $cache[$code]['meta'] ?? [];
+        $retrieved = $this->GetSignalOrderTimestamp($meta['retrievedAt'] ?? null);
+        $previousRetrieved = $this->GetSignalOrderTimestamp($previous['retrievedAt'] ?? null);
+        if ($retrieved > 0 && $previousRetrieved > 0 && $retrieved !== $previousRetrieved) {
+            return $retrieved < $previousRetrieved;
+        }
+        return is_int($meta['webhookSequence'] ?? null) && is_int($previous['webhookSequence'] ?? null)
+            && $meta['webhookSequence'] < $previous['webhookSequence'];
     }
 
     private function GetSignalVariableValue(array $variable, array $body): mixed
@@ -2739,6 +2764,10 @@ class SmartcarVehicle extends IPSModuleStrict
         $value = $body['value'] ?? null;
         if (!is_numeric($value) || !is_finite((float)$value)) {
             return null;
+        }
+        if ($this->ReadPropertyString('ChargePowerInputUnit') === 'W'
+            && !in_array(strtolower(trim((string)($body['unit'] ?? ''))), ['kw', 'kilowatt', 'kilowatts'], true)) {
+            return (float)$value / 1000;
         }
         return (float)$value;
     }

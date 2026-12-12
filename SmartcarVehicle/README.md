@@ -54,7 +54,7 @@ Die Fahrzeugkonfiguration kann auch geöffnet werden, wenn der Splitter vorüber
 
 Öffne die Konfiguration der Fahrzeuginstanz und dort **Aktionen → Batteriekapazität**. Der Bereich zeigt den letzten von Smartcar empfangenen Wert. Mit **Kapazitäten abrufen** holst du die aktuellen Werte und Auswahlmöglichkeiten. Wähle anschließend den passenden Wert und klicke auf **Kapazität setzen**.
 
-Smartcar erlaubt die Änderung bei echten Fahrzeugen, für die mindestens zwei Kapazitäten zur Auswahl stehen. Das gilt sowohl bei fehlender als auch bei bereits hinterlegter Kapazität. Simulierte Fahrzeuge akzeptieren Werte von 10 bis 200 kWh. Nach dem Setzen ruft das Modul das Signal erneut ab.
+Smartcar erlaubt die Änderung bei echten Fahrzeugen, für die mindestens zwei Kapazitäten zur Auswahl stehen. Das gilt sowohl bei fehlender als auch bei bereits hinterlegter Kapazität. Simulierte Fahrzeuge akzeptieren Werte von 10 bis 200 kWh. Nach dem Setzen ruft das Modul das Signal erneut ab. Meldet Smartcar später keine aktuelle Kapazität mehr, zeigt das Formular den fehlenden Wert an. Der letzte Zahlenwert bleibt für bestehende Auswertungen erhalten. Die vom Modul benannte Kapazitätsvariable erhält in diesem Fall den Zusatz **kein aktueller Wert**.
 
 Die Angabe steht für die nominale Bruttokapazität des Hochvoltakkus in kWh und gilt für das Fahrzeug in allen verbundenen Smartcar-Anwendungen. Sie ändert den Akkustand oder das Ladelimit nicht. [Smartcar-API-Dokumentation](https://smartcar.com/docs/api-reference/settings/overview)
 
@@ -88,7 +88,7 @@ Die **Fahrtrichtung** wird mit dem Gradzeichen und einer Nachkommastelle angezei
 
 ### Ladeleistung
 
-Die Rohwerte von `charge-wattage` und `charge-power` werden direkt als kW übernommen, auch bei einer mitgelieferten Kennzeichnung `watts`. Es erfolgt keine Division durch 1000 und keine Einheitenauswahl pro Fahrzeug. Der Rohwert `6` ergibt somit 6,0 kW. Gespeicherte Signalwerte werden beim Speichern der Fahrzeugkonfiguration erneut verarbeitet; bestehende Variablen-IDs bleiben erhalten. Nicht gelieferte Nachkommastellen lassen sich nicht wiederherstellen.
+Die Rohwerte von `charge-wattage` und `charge-power` werden standardmäßig wie bisher direkt als kW angezeigt. Einige Fahrzeuge liefern diese Werte mit der Kennzeichnung `watts`, obwohl der Zahlenwert bereits in kW vorliegt. Liefert Smartcar für dein Fahrzeug tatsächlich Watt, wähle in der Fahrzeuginstanz unter **Einheit des Ladeleistungs-Rohwerts** die Option **W (in kW umrechnen)**. Ausdrücklich als kW gekennzeichnete Werte bleiben auch mit dieser Einstellung unverändert.
 
 Das Debug-Protokoll `WebhookVehicle/Ladedaten` enthält für Ladeleistung und Restdauer den Rohwert, die Signalzeitstempel, die Anzeigeeinheit kW sowie erwartete und gespeicherte Variablenwerte. Es zeigt auch, ob ein älterer OEM-Datenstand vorliegt, eine Checkbox deaktiviert ist oder der bestehende Variablentyp nicht passt.
 

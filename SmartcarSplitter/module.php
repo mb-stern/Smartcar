@@ -4,6 +4,7 @@ class SmartcarSplitter extends IPSModuleStrict
 {
     private const VEHICLE_API_URL = 'https://vehicle.api.smartcar.com/v3';
     private const VEHICLE_MODULE_ID = '{1E1B7C9A-2D4F-4E8A-9C3B-7F6D5A4E2B10}';
+    private const CONFIGURATOR_MODULE_ID = '{8C5C7F4E-2A6D-4B9C-9D2A-1E3F5A7B9C10}';
     private const CONNECT_CONTROL_MODULE_ID = '{9486D575-BE8C-4ED8-B5B5-20930E26DE6F}';
 
     public function Create(): void
@@ -22,12 +23,17 @@ class SmartcarSplitter extends IPSModuleStrict
         $this->RegisterAttributeString('ApplicationAccessToken', '');
         $this->RegisterAttributeInteger('TokenExpiresAt', 0);
         $this->RegisterAttributeString('RedirectURI', '');
-        $this->RegisterAttributeString('LastWebhookID', '');
+        $this->RegisterAttributeString('PendingConnectStates', '{}');
 
         $this->RegisterTimer(
             'TokenTimer',
             0,
             'SMCARS_RequestApplicationAccessToken($_IPS["TARGET"]);'
+        );
+        $this->RegisterTimer(
+            'ConnectionRefreshTimer',
+            0,
+            'SMCARS_RefreshConfiguratorAfterWebhook($_IPS["TARGET"]);'
         );
     }
 
@@ -164,10 +170,7 @@ class SmartcarSplitter extends IPSModuleStrict
         if ($response['statusCode'] !== 200) {
             $this->SendDebug(
                 'Token',
-                'Fehler HTTP ' .
-                $response['statusCode'] .
-                ': ' .
-                $response['body'],
+                'Fehler HTTP ' . $response['statusCode'],
                 0
             );
             $this->SetStatus(202);
@@ -179,7 +182,7 @@ class SmartcarSplitter extends IPSModuleStrict
         if (!is_array($data) || empty($data['access_token'])) {
             $this->SendDebug(
                 'Token',
-                'Unerwartete Antwort: ' . $response['body'],
+                'Ungültige Token-Antwort.',
                 0
             );
             $this->SetStatus(202);
@@ -353,12 +356,14 @@ class SmartcarSplitter extends IPSModuleStrict
             case 'GetWebhookOverview':
                 return json_encode(
                     $this->GetWebhookOverview(
-                        (string)($data['VehicleID'] ?? '')
+                        (string)($data['VehicleID'] ?? ''),
+                        (string)($data['UserID'] ?? '')
                     ),
                     JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE
                 );
 
             case 'SubscribeWebhook':
+            case 'ReloadWebhook':
                 return json_encode(
                     $this->CreateWebhookSubscription(
                         (string)($data['WebhookID'] ?? ''),
@@ -378,16 +383,6 @@ class SmartcarSplitter extends IPSModuleStrict
                     JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE
                 );
 
-            case 'ReloadWebhook':
-                return json_encode(
-                    $this->ReloadVehicleWebhookSubscription(
-                        (string)($data['WebhookID'] ?? ''),
-                        (string)($data['UserID'] ?? ''),
-                        (string)($data['VehicleID'] ?? '')
-                    ),
-                    JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE
-                );
-
             default:
                 return json_encode([
                     'success' => false,
@@ -398,83 +393,46 @@ class SmartcarSplitter extends IPSModuleStrict
 
     public function LoadConnections(): array
     {
-        $token = $this->GetValidApplicationAccessToken();
+        return $this->LoadConnectionsWithFilters([]);
+    }
 
+    private function LoadConnectionsWithFilters(array $filters): array
+    {
+        $token = $this->GetValidApplicationAccessToken();
         if ($token === '') {
             return [];
         }
 
         $allItems = [];
-
-        foreach (['live', 'simulated'] as $mode) {
-            $query = http_build_query([
-                'filter[vehicle.mode]' => $mode,
-                'page[size]' => 100
-            ]);
-
-            $url =
-                'https://vehicle.api.smartcar.com/v3/connections?' .
-                $query;
-
+        $seenLinks = [];
+        for ($page = 1; ; $page++) {
+            $query = http_build_query($filters + ['page[size]' => 100, 'page[number]' => $page], '', '&', PHP_QUERY_RFC3986);
             $response = $this->HttpRequestRaw(
-                'Connections/' . ucfirst($mode),
+                'Connections',
                 'GET',
-                $url,
-                [
-                    'Authorization: Bearer ' . $token,
-                    'Accept: application/json'
-                ]
+                self::VEHICLE_API_URL . '/connections?' . $query,
+                ['Authorization: Bearer ' . $token, 'Accept: application/json']
             );
-
-            if (
-                $response === null
-                || $response['statusCode'] !== 200
-            ) {
-                $this->SendDebug(
-                    'Connections/' . ucfirst($mode),
-                    'Fehler: ' . json_encode(
-                        $response,
-                        JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE
-                    ),
-                    0
-                );
-                continue;
+            $data = json_decode($response['body'] ?? '', true);
+            if (($response['statusCode'] ?? 0) !== 200 || !is_array($data['data'] ?? null)) {
+                $this->SendDebug('Connections', 'Seite ' . $page . ' konnte nicht geladen werden.', 0);
+                return [];
             }
-
-            $data = json_decode($response['body'], true);
-
-            if (
-                !is_array($data)
-                || !isset($data['data'])
-                || !is_array($data['data'])
-            ) {
-                $this->SendDebug(
-                    'Connections/' . ucfirst($mode),
-                    'Unerwartete Antwort: ' . $response['body'],
-                    0
-                );
-                continue;
-            }
-
-            $this->SendDebug(
-                'Connections/' . ucfirst($mode),
-                'Gefundene Connections: ' . count($data['data']),
-                0
-            );
 
             foreach ($data['data'] as $item) {
-                if (!is_array($item)) {
-                    continue;
-                }
-
-                $connectionId = (string)($item['id'] ?? '');
-
-                if ($connectionId !== '') {
-                    $allItems[$connectionId] = $item;
-                } else {
-                    $allItems[] = $item;
+                if (is_array($item) && is_string($item['id'] ?? null) && $item['id'] !== '') {
+                    $allItems[$item['id']] = $item;
                 }
             }
+            $next = $data['links']['next'] ?? null;
+            if (!is_string($next) || $next === '') {
+                break;
+            }
+            if (isset($seenLinks[$next])) {
+                $this->SendDebug('Connections', 'Smartcar hat eine wiederholte Folgeseite geliefert.', 0);
+                return [];
+            }
+            $seenLinks[$next] = true;
         }
 
         $connections = [];
@@ -851,7 +809,7 @@ class SmartcarSplitter extends IPSModuleStrict
         array $headers,
         ?string $content = null,
         int $timeout = 30,
-        bool $followRedirects = true
+        bool $followRedirects = false
     ): ?array {
         $headerText =
             implode("\r\n", $headers) .
@@ -912,10 +870,7 @@ class SmartcarSplitter extends IPSModuleStrict
 
         $this->SendDebug(
             $context,
-            'HTTP ' .
-            $statusCode .
-            ': ' .
-            $body,
+            'HTTP ' . $statusCode . ($context === 'Token' ? '' : ': ' . $body),
             0
         );
 
@@ -951,24 +906,7 @@ class SmartcarSplitter extends IPSModuleStrict
             $_SERVER['REQUEST_METHOD']
             ?? 'GET';
 
-        $uri =
-            $_SERVER['REQUEST_URI']
-            ?? '';
-
-        $qs =
-            $_SERVER['QUERY_STRING']
-            ?? '';
-
-        $this->SendDebug(
-            'Webhook/Request',
-            'method=' .
-            $method .
-            ' uri=' .
-            $uri .
-            ' qs=' .
-            $qs,
-            0
-        );
+        $this->SendDebug('Webhook/Request', 'method=' . $method, 0);
 
         if ($method === 'GET') {
             $this->HandleConnectRedirect();
@@ -987,34 +925,16 @@ class SmartcarSplitter extends IPSModuleStrict
             return;
         }
 
-        $sigHeader =
-            $this->GetRequestHeader(
-                'SC-Signature'
-            )
-            ?? $this->GetRequestHeader(
-                'X-Smartcar-Signature'
-            )
-            ?? '';
+        $this->HandleWebhookPost(file_get_contents('php://input') ?: '');
+    }
 
-        $this->SendDebug(
-            'Webhook/SignatureHeader',
-            $sigHeader !== ''
-                ? $sigHeader
-                : '(leer)',
-            0
-        );
-
-        $raw =
-            file_get_contents(
-                'php://input'
-            )
-            ?: '';
-
-        $this->SendDebug(
-            'Webhook/RAW',
-            $raw,
-            0
-        );
+    private function HandleWebhookPost(string $raw): void
+    {
+        if (!$this->VerifyWebhookSignature($raw)) {
+            http_response_code(401);
+            echo 'Unauthorized';
+            return;
+        }
 
         $payload =
             json_decode(
@@ -1040,35 +960,8 @@ class SmartcarSplitter extends IPSModuleStrict
                 ?? ''
             );
 
-        $receivedWebhookId =
-            trim(
-                (string)(
-                    $payload['meta']['webhookId']
-                    ?? ''
-                )
-            );
-
-        if ($receivedWebhookId !== '') {
-            $this->WriteAttributeString(
-                'LastWebhookID',
-                $receivedWebhookId
-            );
-        }
-
         if ($eventType === 'VERIFY') {
-            $this->HandleWebhookVerify(
-                $payload
-            );
-            return;
-        }
-
-        if (
-            !$this->VerifyWebhookSignature(
-                $raw
-            )
-        ) {
-            http_response_code(401);
-            echo 'Unauthorized';
+            $this->HandleWebhookVerify($payload);
             return;
         }
 
@@ -1131,15 +1024,7 @@ class SmartcarSplitter extends IPSModuleStrict
                 }
 
                 if ($isFirstDelivery) {
-                    $this->SendDebug(
-                        'Webhook/FIRST_DELIVERY',
-                        'Synchronisiere Connections; neue Fahrzeuge werden nur im Konfigurator zur Erstellung angeboten.',
-                        0
-                    );
-
-                    $this->SyncVehiclesFromConnectionsWithRetry(
-                        3
-                    );
+                    $this->SetTimerInterval('ConnectionRefreshTimer', 1000);
                 }
 
                 if ($vehicleId !== '') {
@@ -1182,48 +1067,19 @@ class SmartcarSplitter extends IPSModuleStrict
         }
     }
 
-    private function HandleWebhookVerify(
-        array $payload
-    ): void {
-        $challenge =
-            (string)(
-                $payload['data']['challenge']
-                ?? ($payload['challenge'] ?? '')
-            );
-
-        if ($challenge === '') {
+    private function HandleWebhookVerify(array $payload): void
+    {
+        $challenge = $payload['data']['challenge'] ?? $payload['challenge'] ?? null;
+        $managementToken = trim($this->ReadPropertyString('ManagementToken'));
+        if (!is_string($challenge) || $challenge === '' || $managementToken === '') {
             http_response_code(400);
             echo 'Bad Request';
             return;
         }
 
-        $managementToken =
-            trim(
-                $this->ReadPropertyString(
-                    'ManagementToken'
-                )
-            );
-
-        if ($managementToken !== '') {
-            $challenge =
-                hash_hmac(
-                    'sha256',
-                    $challenge,
-                    $managementToken
-                );
-        }
-
-        header(
-            'Content-Type: application/json'
-        );
-
-        echo json_encode(
-            [
-                'challenge' => $challenge
-            ],
-            JSON_UNESCAPED_SLASHES |
-            JSON_UNESCAPED_UNICODE
-        );
+        http_response_code(200);
+        header('Content-Type: application/json');
+        echo json_encode(['challenge' => hash_hmac('sha256', $challenge, $managementToken)]);
     }
 
     private function VerifyWebhookSignature(
@@ -1276,14 +1132,7 @@ class SmartcarSplitter extends IPSModuleStrict
                 trim($signature)
             )
         ) {
-            $this->SendDebug(
-                'Webhook/Signature',
-                'Ungültig. expected=' .
-                $calculated .
-                ' received=' .
-                $signature,
-                0
-            );
+            $this->SendDebug('Webhook/Signature', 'Ungültige Signatur.', 0);
             return false;
         }
 
@@ -1317,6 +1166,13 @@ class SmartcarSplitter extends IPSModuleStrict
             );
 
         foreach ($instanceIds as $instanceId) {
+            if ((int)(IPS_GetInstance($instanceId)['ConnectionID'] ?? 0) !== $this->InstanceID) {
+                continue;
+            }
+            $eventUserId = (string)($payload['data']['user']['id'] ?? '');
+            if ($eventUserId !== '' && (string)IPS_GetProperty($instanceId, 'UserID') !== $eventUserId) {
+                continue;
+            }
             $currentVehicleId =
                 (string)@IPS_GetProperty(
                     $instanceId,
@@ -1439,18 +1295,9 @@ class SmartcarSplitter extends IPSModuleStrict
             $mode = 'live';
         }
 
+        $state = $this->CreateConnectState($this->ExtractVehicleIdFromVehicleAccessSyncState($state));
         if ($state === '') {
-            try {
-                $state =
-                    'connect_' .
-                    bin2hex(
-                        random_bytes(12)
-                    );
-            } catch (Throwable $e) {
-                $state =
-                    'connect_' .
-                    uniqid('', true);
-            }
+            return 'Fehler: Smartcar Connect konnte nicht vorbereitet werden.';
         }
 
         $query = [
@@ -1470,20 +1317,7 @@ class SmartcarSplitter extends IPSModuleStrict
                 PHP_QUERY_RFC3986
             );
 
-        $this->SendDebug(
-            'ConnectURL/Build',
-            json_encode([
-                'flow' => 'authorize',
-                'mode' => $mode,
-                'responseType' => 'none',
-                'applicationId' => $applicationID,
-                'permissionSource' =>
-                    'vehicle_access_dashboard',
-                'url' => $url
-            ], JSON_UNESCAPED_SLASHES |
-               JSON_UNESCAPED_UNICODE),
-            0
-        );
+        $this->SendDebug('ConnectURL/Build', 'Connect-Link erstellt.', 0);
 
         return $url;
     }
@@ -1520,22 +1354,9 @@ class SmartcarSplitter extends IPSModuleStrict
                 'Fehler: Vehicle ID fehlt.';
         }
 
+        $state = $this->CreateConnectState($vehicleId);
         if ($state === '') {
-            try {
-                $state =
-                    'reauth_' .
-                    $vehicleId .
-                    '_' .
-                    bin2hex(
-                        random_bytes(8)
-                    );
-            } catch (Throwable $e) {
-                $state =
-                    'reauth_' .
-                    $vehicleId .
-                    '_' .
-                    uniqid('', true);
-            }
+            return 'Fehler: Smartcar Connect konnte nicht vorbereitet werden.';
         }
 
         $query = [
@@ -1555,19 +1376,7 @@ class SmartcarSplitter extends IPSModuleStrict
                 PHP_QUERY_RFC3986
             );
 
-        $this->SendDebug(
-            'ReauthURL/Build',
-            json_encode([
-                'flow' => 'reauthenticate',
-                'vehicleId' => $vehicleId,
-                'responseType' => 'vehicle_id',
-                'applicationId' => $applicationID,
-                'permissionSource' => 'vehicle_access_dashboard',
-                'url' => $url
-            ], JSON_UNESCAPED_SLASHES |
-               JSON_UNESCAPED_UNICODE),
-            0
-        );
+        $this->SendDebug('ReauthURL/Build', 'Erneuter Connect-Link erstellt.', 0);
 
         return $url;
     }
@@ -1697,206 +1506,161 @@ class SmartcarSplitter extends IPSModuleStrict
         return '';
     }
 
+    private function CreateConnectState(string $vehicleId): string
+    {
+        $lock = 'SmartcarConnectState_' . $this->InstanceID;
+        if (!IPS_SemaphoreEnter($lock, 1000)) {
+            return '';
+        }
+        try {
+            $state = bin2hex(random_bytes(24));
+            $states = $this->ReadPendingConnectStates();
+            $states[$state] = ['vehicleId' => $vehicleId, 'expires' => time() + 900];
+            $this->WriteAttributeString('PendingConnectStates', json_encode(array_slice($states, -64, null, true)));
+            return $state;
+        } finally {
+            IPS_SemaphoreLeave($lock);
+        }
+    }
+
+    private function ReadPendingConnectStates(): array
+    {
+        $states = json_decode($this->ReadAttributeString('PendingConnectStates'), true);
+        $now = time();
+        return array_filter(is_array($states) ? $states : [], static fn(array $entry): bool => ($entry['expires'] ?? 0) > $now);
+    }
+
+    private function ConsumeConnectState(mixed $state): ?array
+    {
+        if (!is_string($state) || preg_match('/^[0-9a-f]{48}$/D', $state) !== 1) {
+            return null;
+        }
+        $lock = 'SmartcarConnectState_' . $this->InstanceID;
+        if (!IPS_SemaphoreEnter($lock, 1000)) {
+            return null;
+        }
+        try {
+            $states = $this->ReadPendingConnectStates();
+            $context = $states[$state] ?? null;
+            unset($states[$state]);
+            $this->WriteAttributeString('PendingConnectStates', json_encode($states));
+            return $context;
+        } finally {
+            IPS_SemaphoreLeave($lock);
+        }
+    }
+
     private function HandleConnectRedirect(): void
     {
-        $error = (string)($_GET['error'] ?? '');
-        $errorDescription = (string)($_GET['error_description'] ?? '');
-
-        if ($error !== '') {
-            $this->SendDebug(
-                'Connect/RedirectError',
-                $error . ' ' . $errorDescription,
-                0
-            );
-
-            http_response_code(200);
-            header('Content-Type: text/html; charset=utf-8');
-            echo '<!doctype html><html><head><meta charset="utf-8"><title>Smartcar Connect</title></head><body>';
-            echo '<h2>Smartcar Connect fehlgeschlagen</h2>';
-            echo '<p>' . htmlspecialchars($error . ' ' . $errorDescription) . '</p>';
-            echo '<p>Dieses Fenster kann geschlossen werden.</p>';
-            echo '</body></html>';
+        $context = $this->ConsumeConnectState($_GET['state'] ?? null);
+        if ($context === null) {
+            $this->RenderConnectResult(400, 'Smartcar Connect konnte nicht bestätigt werden', 'Starte die Verbindung erneut aus IP-Symcon.');
             return;
         }
 
-        $code = (string)($_GET['code'] ?? '');
-        $userId = (string)($_GET['user_id'] ?? ($_GET['userId'] ?? ''));
-        $state = (string)($_GET['state'] ?? '');
-        $redirectVehicleId = (string)($_GET['vehicle_id'] ?? ($_GET['vehicleId'] ?? ''));
-
-        $this->SendDebug(
-            'Connect/Redirect',
-            json_encode([
-                'code' => $code !== '' ? '<present>' : '',
-                'vehicle_id' => $redirectVehicleId,
-                'user_id' => $userId,
-                'state' => $state
-            ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
-            0
-        );
-
-        $syncVehicleId =
-            $this->ExtractVehicleIdFromVehicleAccessSyncState(
-                $state
-            );
-
-        $vehicleId = $redirectVehicleId !== ''
-            ? $redirectVehicleId
-            : (
-                $syncVehicleId !== ''
-                    ? $syncVehicleId
-                    : $this->ExtractVehicleIdFromState($state)
-            );
-
-
-        if ($userId !== '') {
-            $this->SyncVehiclesForUserWithRetry($userId);
-        } else {
-            $this->SyncVehiclesFromConnectionsWithRetry();
+        $error = $_GET['error'] ?? '';
+        if ($error !== '') {
+            $description = $_GET['error_description'] ?? '';
+            $this->RenderConnectResult(400, 'Smartcar Connect fehlgeschlagen', trim(
+                (is_string($error) ? $error : '') . ' ' . (is_string($description) ? $description : '')
+            ));
+            return;
         }
 
-        if ($syncVehicleId !== '') {
-            if ($userId === '') {
-                $userId =
-                    $this->FindUserIdForVehicle(
-                        $syncVehicleId
-                    );
-            }
-
-            $resubscribeResult =
-                $this->ResubscribeVehicleWebhook(
-                    $syncVehicleId,
-                    $userId
-                );
-
-            $this->SendDebug(
-                'Webhook/ResubscribeResult',
-                json_encode(
-                    $resubscribeResult,
-                    JSON_UNESCAPED_SLASHES |
-                    JSON_UNESCAPED_UNICODE
-                ),
-                0
-            );
+        $userId = $_GET['user_id'] ?? $_GET['userId'] ?? '';
+        $redirectVehicleId = $_GET['vehicle_id'] ?? $_GET['vehicleId'] ?? '';
+        $vehicleId = $context['vehicleId'];
+        if (!is_string($userId) || ($userId !== '' && preg_match('/^[A-Za-z0-9_-]+$/D', $userId) !== 1)
+            || !is_string($redirectVehicleId) || ($vehicleId !== '' && $vehicleId !== $redirectVehicleId)) {
+            $this->RenderConnectResult(400, 'Smartcar Connect fehlgeschlagen', 'Die Zuordnung des Rückrufs stimmt nicht mit der Anfrage überein.');
+            return;
         }
 
-        if ($vehicleId !== '') {
-            $instanceId =
-                $this->FindVehicleInstanceByVehicleId(
-                    $vehicleId
-                );
-
-            if (
-                $instanceId > 0
-                && function_exists(
-                    'SMCARV_ApplySelectedCapabilities'
-                )
-            ) {
-                SMCARV_ApplySelectedCapabilities(
-                    $instanceId
-                );
-
-                $this->SendDebug(
-                    'Connect/VehicleRefresh',
-                    'Vehicle Access synchronisiert und Capabilities angewendet für Instanz ' .
-                    $instanceId,
-                    0
-                );
-            }
-        } elseif ($userId !== '') {
-            $instanceIds =
-                @IPS_GetInstanceListByModuleID(
-                    self::VEHICLE_MODULE_ID
-                );
-
-            if (is_array($instanceIds)) {
-                foreach ($instanceIds as $instanceId) {
-                    $instanceUserId =
-                        (string)@IPS_GetProperty(
-                            $instanceId,
-                            'UserID'
-                        );
-
-                    if ($instanceUserId !== $userId) {
-                        continue;
-                    }
-
-                    if (
-                        function_exists(
-                            'SMCARV_ApplySelectedCapabilities'
-                        )
-                    ) {
-                        SMCARV_ApplySelectedCapabilities(
-                            $instanceId
-                        );
-                    }
-
-                    $this->SendDebug(
-                        'Connect/UserRefresh',
-                        'Capabilities angewendet für UserID=' .
-                        $userId .
-                        ', Instanz=' .
-                        $instanceId,
-                        0
-                    );
-                }
-            }
+        if ($vehicleId !== '' && !$this->RefreshVehicleConnection($vehicleId, $userId)) {
+            $this->RenderConnectResult(502, 'Fahrzeugzugriff konnte nicht aktualisiert werden', 'Prüfe die Verbindung im Smartcar-Konfigurator.');
+            return;
         }
 
-        http_response_code(200);
+        $this->SetTimerInterval('ConnectionRefreshTimer', 1000);
+        $this->RenderConnectResult(200, 'Smartcar Connect abgeschlossen', $vehicleId === ''
+            ? 'Deine Fahrzeugverbindungen findest du im Smartcar-Konfigurator.'
+            : 'Die Fahrzeugverbindung und ihre Berechtigungen wurden aktualisiert.');
+    }
+
+    private function RenderConnectResult(int $status, string $title, string $message): void
+    {
+        http_response_code($status);
         header('Content-Type: text/html; charset=utf-8');
-
-        echo '<!doctype html><html><head><meta charset="utf-8"><title>Smartcar Connect</title>';
-        echo '<style>body{font-family:Arial,sans-serif;margin:40px;color:#222}.ok{color:#16803c}</style>';
-        echo '</head><body>';
-        echo '<h2 class="ok">Smartcar erfolgreich verbunden</h2>';
-
-        if ($syncVehicleId !== '') {
-            echo '<p>Vehicle Access wurde synchronisiert. Die Webhook-Subscription wurde neu initialisiert.</p>';
-        } else {
-            echo '<p>Die Verbindung zum OEM wurde bestätigt.</p>';
-        }
-
-        echo '<p>Du kannst dieses Fenster jetzt schließen und zu IP-Symcon zurückkehren.</p>';
-        echo '</body></html>';
+        header('Cache-Control: no-store');
+        header('Referrer-Policy: no-referrer');
+        echo '<!doctype html><html lang="de"><meta charset="utf-8"><title>Smartcar Connect</title><body>';
+        echo '<h2>' . htmlspecialchars($title) . '</h2><p>' . htmlspecialchars($message) . '</p>';
+        echo '<p>Du kannst dieses Fenster schließen und zu IP-Symcon zurückkehren.</p></body></html>';
     }
 
     private function ExtractVehicleIdFromVehicleAccessSyncState(string $state): string
     {
-        if (preg_match('/^vehicle_access_sync_([0-9a-fA-F-]{36})_[0-9a-fA-F]+$/', $state, $m)) {
+        if (preg_match('/^vehicle_access_sync_([0-9a-fA-F-]{36})_[0-9a-fA-F]+$/D', $state, $m)) {
             return $m[1];
         }
-
         return '';
     }
 
-    private function FindUserIdForVehicle(
-        string $vehicleId
-    ): string {
-        $connections =
-            $this->LoadConnections();
-
-        foreach ($connections as $connection) {
-            if (
-                (string)(
-                    $connection['vehicleId']
-                    ?? ''
-                ) !== $vehicleId
-            ) {
-                continue;
+    private function RefreshVehicleConnection(string $vehicleId, string $userId): bool
+    {
+        if ($userId === '') {
+            $instanceId = $this->FindVehicleInstanceByVehicleId($vehicleId);
+            if ($instanceId > 0) {
+                $userId = (string)IPS_GetProperty($instanceId, 'UserID');
             }
-
-            return
-                (string)(
-                    $connection['userId']
-                    ?? ''
-                );
         }
-
-        return '';
+        $filters = ['filter[vehicleId]' => $vehicleId];
+        if ($userId !== '') {
+            $filters['filter[userId]'] = $userId;
+        }
+        for ($attempt = 0; $attempt < 3; $attempt++) {
+            foreach ($this->LoadConnectionsWithFilters($filters) as $connection) {
+                if ($connection['vehicleId'] !== $vehicleId || ($userId !== '' && $connection['userId'] !== $userId)) {
+                    continue;
+                }
+                $instanceId = $this->FindVehicleInstanceByVehicleId($vehicleId, $connection['userId']);
+                if ($instanceId <= 0) {
+                    return false;
+                }
+                $changed = false;
+                foreach ([
+                    'ConnectionID' => $connection['connectionId'],
+                    'UserID' => $connection['userId'],
+                    'Permissions' => json_encode($connection['permissions'])
+                ] as $property => $value) {
+                    if (IPS_GetProperty($instanceId, $property) !== $value) {
+                        IPS_SetProperty($instanceId, $property, $value);
+                        $changed = true;
+                    }
+                }
+                if ($changed) {
+                    IPS_ApplyChanges($instanceId);
+                }
+                return true;
+            }
+            if ($attempt < 2) {
+                usleep(500000);
+            }
+        }
+        return false;
     }
 
-    private function GetWebhookOverview(string $vehicleId): array
+    public function RefreshConfiguratorAfterWebhook(): void
+    {
+        $this->SetTimerInterval('ConnectionRefreshTimer', 0);
+        foreach (IPS_GetInstanceListByModuleID(self::CONFIGURATOR_MODULE_ID) as $instanceId) {
+            if ((int)(IPS_GetInstance($instanceId)['ConnectionID'] ?? 0) === $this->InstanceID) {
+                SMCARCFG_ReloadConfiguratorForm($instanceId);
+            }
+        }
+    }
+
+    private function GetWebhookOverview(string $vehicleId, string $userId): array
     {
         $vehicleId = trim($vehicleId);
 
@@ -1936,7 +1700,7 @@ class SmartcarSplitter extends IPSModuleStrict
                 [
                     'filter[vehicleId]' => $vehicleId,
                     'page[size]' => 100
-                ],
+                ] + ($userId === '' ? [] : ['filter[userId]' => $userId]),
                 '',
                 '&',
                 PHP_QUERY_RFC3986
@@ -2116,7 +1880,8 @@ class SmartcarSplitter extends IPSModuleStrict
             'webhookId' => $webhookId,
             'vehicleId' => $vehicleId,
             'statusCode' => $response['statusCode'] ?? 0,
-            'body' => $response['body'] ?? ''
+            'body' => $response['body'] ?? '',
+            'error' => $ok ? '' : 'Smartcar konnte die Webhook-Zuordnung nicht anlegen.'
         ];
     }
 
@@ -2126,8 +1891,8 @@ class SmartcarSplitter extends IPSModuleStrict
         $vehicleId = trim($vehicleId);
         $userId = trim($userId);
 
-        if ($webhookId === '' || $vehicleId === '') {
-            return ['success' => false, 'error' => 'WebhookID oder VehicleID fehlt.'];
+        if ($webhookId === '' || $vehicleId === '' || $userId === '') {
+            return ['success' => false, 'error' => 'WebhookID, UserID oder VehicleID fehlt.'];
         }
 
         $token = $this->GetValidApplicationAccessToken();
@@ -2138,11 +1903,9 @@ class SmartcarSplitter extends IPSModuleStrict
         $filters = [
             'filter[vehicleId]' => $vehicleId,
             'filter[webhookId]' => $webhookId,
+            'filter[userId]' => $userId,
             'page[size]' => 100
         ];
-        if ($userId !== '') {
-            $filters['filter[userId]'] = $userId;
-        }
 
         $listUrl =
             'https://management.api.smartcar.com/v3/subscriptions?' .
@@ -2210,566 +1973,8 @@ class SmartcarSplitter extends IPSModuleStrict
         ];
     }
 
-    private function ReloadVehicleWebhookSubscription(string $webhookId, string $userId, string $vehicleId): array
+    private function FindVehicleInstanceByVehicleId(string $vehicleId, string $userId = ''): int
     {
-        $remove = $this->RemoveVehicleWebhookSubscriptions($webhookId, $vehicleId, $userId);
-        if (empty($remove['success'])) {
-            return [
-                'success' => false,
-                'error' => 'Bestehende Subscription konnte nicht entfernt werden.',
-                'remove' => $remove
-            ];
-        }
-
-        $create = $this->CreateWebhookSubscription($webhookId, $userId, $vehicleId);
-
-        return [
-            'success' => !empty($create['success']),
-            'webhookId' => $webhookId,
-            'vehicleId' => $vehicleId,
-            'remove' => $remove,
-            'create' => $create
-        ];
-    }
-
-    private function GetWebhookIdForResubscribe(): string
-    {
-        $configured =
-            trim(
-                $this->ReadPropertyString(
-                    'WebhookID'
-                )
-            );
-
-        if ($configured !== '') {
-            return $configured;
-        }
-
-        return
-            trim(
-                $this->ReadAttributeString(
-                    'LastWebhookID'
-                )
-            );
-    }
-
-    private function ResubscribeVehicleWebhook(
-        string $vehicleId,
-        string $userId
-    ): array {
-        $vehicleId =
-            trim(
-                $vehicleId
-            );
-
-        $userId =
-            trim(
-                $userId
-            );
-
-        $webhookId =
-            $this->GetWebhookIdForResubscribe();
-
-        if ($vehicleId === '') {
-            return [
-                'success' => false,
-                'error' => 'VehicleID fehlt.'
-            ];
-        }
-
-        if ($userId === '') {
-            return [
-                'success' => false,
-                'error' => 'UserID fehlt.'
-            ];
-        }
-
-        if ($webhookId === '') {
-            return [
-                'success' => false,
-                'error' =>
-                    'WebhookID fehlt. Bitte im Splitter konfigurieren oder zuerst einen Webhook empfangen.'
-            ];
-        }
-
-        $token =
-            $this->GetValidApplicationAccessToken();
-
-        if ($token === '') {
-            return [
-                'success' => false,
-                'error' =>
-                    'Kein gültiges Application Access Token.'
-            ];
-        }
-
-        $listUrl =
-            'https://management.api.smartcar.com/v3/subscriptions?' .
-            http_build_query(
-                [
-                    'filter[vehicleId]' =>
-                        $vehicleId,
-                    'filter[webhookId]' =>
-                        $webhookId,
-                    'page[size]' =>
-                        100
-                ],
-                '',
-                '&',
-                PHP_QUERY_RFC3986
-            );
-
-        $listResponse =
-            $this->HttpRequestRaw(
-                'Webhook/ListSubscriptions',
-                'GET',
-                $listUrl,
-                [
-                    'Authorization: Bearer ' .
-                    $token,
-                    'Accept: application/json'
-                ]
-            );
-
-        if (
-            $listResponse === null
-            || $listResponse['statusCode'] < 200
-            || $listResponse['statusCode'] >= 300
-        ) {
-            return [
-                'success' => false,
-                'error' =>
-                    'Subscriptions konnten nicht geladen werden.',
-                'response' =>
-                    $listResponse
-            ];
-        }
-
-        $listData =
-            json_decode(
-                $listResponse['body'],
-                true
-            );
-
-        $subscriptions =
-            is_array(
-                $listData['data']
-                ?? null
-            )
-                ? $listData['data']
-                : [];
-
-        $deleted = [];
-
-        foreach ($subscriptions as $subscription) {
-            if (!is_array($subscription)) {
-                continue;
-            }
-
-            $subscriptionId =
-                trim(
-                    (string)(
-                        $subscription['id']
-                        ?? ''
-                    )
-                );
-
-            if ($subscriptionId === '') {
-                continue;
-            }
-
-            $deleteUrl =
-                'https://management.api.smartcar.com/v3/subscriptions/' .
-                rawurlencode(
-                    $subscriptionId
-                );
-
-            $deleteResponse =
-                $this->HttpRequestRaw(
-                    'Webhook/DeleteSubscription',
-                    'DELETE',
-                    $deleteUrl,
-                    [
-                        'Authorization: Bearer ' .
-                        $token,
-                        'Accept: application/json'
-                    ]
-                );
-
-            $deleteOk =
-                $deleteResponse !== null
-                && $deleteResponse['statusCode'] >= 200
-                && $deleteResponse['statusCode'] < 300;
-
-            $deleted[] = [
-                'subscriptionId' =>
-                    $subscriptionId,
-                'success' =>
-                    $deleteOk,
-                'statusCode' =>
-                    $deleteResponse['statusCode']
-                    ?? 0
-            ];
-
-            if (!$deleteOk) {
-                return [
-                    'success' => false,
-                    'error' =>
-                        'Bestehende Subscription konnte nicht entfernt werden.',
-                    'deleted' =>
-                        $deleted
-                ];
-            }
-        }
-
-        $createBody =
-            json_encode(
-                [
-                    'data' => [
-                        'attributes' => [
-                            'webhookId' =>
-                                $webhookId,
-                            'userId' =>
-                                $userId,
-                            'vehicleId' =>
-                                $vehicleId
-                        ]
-                    ]
-                ],
-                JSON_UNESCAPED_SLASHES |
-                JSON_UNESCAPED_UNICODE
-            );
-
-        $createResponse =
-            $this->HttpRequestRaw(
-                'Webhook/CreateSubscription',
-                'POST',
-                'https://management.api.smartcar.com/v3/subscriptions',
-                [
-                    'Authorization: Bearer ' .
-                    $token,
-                    'Accept: application/json',
-                    'Content-Type: application/json'
-                ],
-                $createBody
-            );
-
-        $createOk =
-            $createResponse !== null
-            && $createResponse['statusCode'] >= 200
-            && $createResponse['statusCode'] < 300;
-
-        return [
-            'success' =>
-                $createOk,
-            'vehicleId' =>
-                $vehicleId,
-            'userId' =>
-                $userId,
-            'webhookId' =>
-                $webhookId,
-            'deleted' =>
-                $deleted,
-            'createStatusCode' =>
-                $createResponse['statusCode']
-                ?? 0,
-            'createBody' =>
-                $createResponse['body']
-                ?? ''
-        ];
-    }
-
-    private function LoadConnectionsForUser(string $userId): array
-    {
-        $userId = trim($userId);
-
-        if ($userId === '') {
-            return [];
-        }
-
-        $token = $this->GetValidApplicationAccessToken();
-
-        if ($token === '') {
-            return [];
-        }
-
-        $url =
-            'https://vehicle.api.smartcar.com/v3/connections?' .
-            http_build_query([
-                'filter[userId]' => $userId,
-                'filter[vehicle.mode]' => 'simulated',
-                'page[size]' => 100
-            ]);
-
-        $response = $this->HttpRequestRaw(
-            'Connections/User',
-            'GET',
-            $url,
-            [
-                'Authorization: Bearer ' . $token,
-                'Accept: application/json',
-                'sc-user-id: ' . $userId
-            ]
-        );
-
-        if (
-            $response === null
-            || $response['statusCode'] !== 200
-        ) {
-            $this->SendDebug(
-                'Connections/User',
-                'Fehler für UserID=' . $userId . ': ' .
-                json_encode(
-                    $response,
-                    JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE
-                ),
-                0
-            );
-            return [];
-        }
-
-        $data = json_decode($response['body'], true);
-
-        if (
-            !is_array($data)
-            || !isset($data['data'])
-            || !is_array($data['data'])
-        ) {
-            $this->SendDebug(
-                'Connections/User',
-                'Unerwartete Antwort für UserID=' . $userId . ': ' .
-                $response['body'],
-                0
-            );
-            return [];
-        }
-
-        $connections = [];
-
-        foreach ($data['data'] as $item) {
-            if (!is_array($item)) {
-                continue;
-            }
-
-            $connectionId = (string)($item['id'] ?? '');
-
-            $attributes = is_array($item['attributes'] ?? null)
-                ? $item['attributes']
-                : [];
-
-            $vehicle = is_array($attributes['vehicle'] ?? null)
-                ? $attributes['vehicle']
-                : [];
-
-            $vehicleId = (string)(
-                $item['relationships']['vehicle']['data']['id']
-                ?? ''
-            );
-
-            $itemUserId = (string)(
-                $item['relationships']['user']['data']['id']
-                ?? $userId
-            );
-
-            if (
-                $connectionId === ''
-                || $vehicleId === ''
-            ) {
-                continue;
-            }
-
-            $make = (string)($vehicle['make'] ?? '');
-            $model = (string)($vehicle['model'] ?? '');
-            $year = (string)($vehicle['year'] ?? '');
-
-            $modeValue = (string)(
-                $vehicle['mode']
-                ?? ($attributes['mode'] ?? '')
-            );
-
-            $powertrainType = (string)(
-                $vehicle['powertrainType']
-                ?? ''
-            );
-
-            $caption = trim(
-                $make . ' ' . $model . ' ' . $year
-            );
-
-            if ($caption === '') {
-                $caption = $vehicleId;
-            }
-
-            $connections[] = [
-                'connectionId' => $connectionId,
-                'vehicleId' => $vehicleId,
-                'userId' => $itemUserId,
-                'caption' => $caption,
-                'make' => $make,
-                'model' => $model,
-                'year' => $year,
-                'mode' => $modeValue,
-                'powertrainType' => $powertrainType,
-                'permissions' => $attributes['permissions'] ?? []
-            ];
-        }
-
-        $this->SendDebug(
-            'Connections/User',
-            'UserID=' . $userId .
-            ', gefundene Connections=' . count($connections),
-            0
-        );
-
-        return $connections;
-    }
-
-    private function SyncVehiclesForUserWithRetry(
-        string $userId,
-        int $maxAttempts = 10
-    ): void {
-        $userId = trim($userId);
-
-        if ($userId === '') {
-            $this->SyncVehiclesFromConnectionsWithRetry($maxAttempts);
-            return;
-        }
-
-        $maxAttempts = max(1, $maxAttempts);
-
-        for (
-            $attempt = 1;
-            $attempt <= $maxAttempts;
-            $attempt++
-        ) {
-            $connections =
-                $this->LoadConnectionsForUser($userId);
-
-            $this->SendDebug(
-                'Connect/SyncUserVehicles',
-                'Versuch ' .
-                $attempt .
-                '/' .
-                $maxAttempts .
-                ', UserID=' .
-                $userId .
-                ', Connections=' .
-                count($connections),
-                0
-            );
-
-            if (!empty($connections)) {
-                $this->ReportConnectionsToConfigurator(
-                    $connections
-                );
-
-                $this->SyncVehiclesFromConnectionsWithRetry(1);
-                return;
-            }
-
-            if ($attempt < $maxAttempts) {
-                usleep(1000000);
-            }
-        }
-
-        $this->SendDebug(
-            'Connect/SyncUserVehicles',
-            'Nach ' .
-            $maxAttempts .
-            ' Versuchen keine Connection für UserID=' .
-            $userId .
-            ' gefunden.',
-            0
-        );
-
-        $this->SyncVehiclesFromConnectionsWithRetry(1);
-    }
-
-    private function SyncVehiclesFromConnectionsWithRetry(
-        int $maxAttempts = 5
-    ): void {
-        $maxAttempts =
-            max(
-                1,
-                $maxAttempts
-            );
-
-        for (
-            $attempt = 1;
-            $attempt <= $maxAttempts;
-            $attempt++
-        ) {
-            $connections =
-                $this->LoadConnections();
-
-            $this->SendDebug(
-                'Connect/SyncVehicles',
-                'Versuch ' .
-                $attempt .
-                '/' .
-                $maxAttempts .
-                ', Connections=' .
-                count($connections),
-                0
-            );
-
-            if (!empty($connections)) {
-                $this->ReportConnectionsToConfigurator(
-                    $connections
-                );
-                return;
-            }
-
-            if (
-                $attempt <
-                $maxAttempts
-            ) {
-                usleep(500000);
-            }
-        }
-
-        $this->SendDebug(
-            'Connect/SyncVehicles',
-            'Nach ' .
-            $maxAttempts .
-            ' Versuchen keine Connection gefunden.',
-            0
-        );
-    }
-
-    private function ReportConnectionsToConfigurator(array $connections): void
-    {
-        foreach ($connections as $connection) {
-            if (!is_array($connection)) {
-                continue;
-            }
-
-            $vehicleId = trim((string)($connection['vehicleId'] ?? ''));
-            if ($vehicleId === '') {
-                continue;
-            }
-
-            $instanceId = $this->FindVehicleInstanceByVehicleId($vehicleId);
-
-            $this->SendDebug(
-                'Connect/Configurator',
-                json_encode([
-                    'vehicleId' => $vehicleId,
-                    'instanceID' => $instanceId,
-                    'connectionId' => (string)($connection['connectionId'] ?? ''),
-                    'userId' => (string)($connection['userId'] ?? ''),
-                    'action' => $instanceId > 0
-                        ? 'Vorhandene Instanz erkannt; Konfigurationsabgleich erfolgt im Konfigurator.'
-                        : 'Keine Instanz vorhanden; Erstellung wird im Konfigurator angeboten.'
-                ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
-                0
-            );
-        }
-    }
-
-    private function FindVehicleInstanceByVehicleId(
-        string $vehicleId
-    ): int {
         $instanceIds =
             @IPS_GetInstanceListByModuleID(
                 self::VEHICLE_MODULE_ID
@@ -2780,33 +1985,14 @@ class SmartcarSplitter extends IPSModuleStrict
         }
 
         foreach ($instanceIds as $instanceId) {
-            if (
-                (string)@IPS_GetProperty(
-                    $instanceId,
-                    'VehicleID'
-                ) === $vehicleId
-            ) {
+            if ((int)(IPS_GetInstance($instanceId)['ConnectionID'] ?? 0) === $this->InstanceID
+                && (string)IPS_GetProperty($instanceId, 'VehicleID') === $vehicleId
+                && ($userId === '' || in_array(IPS_GetProperty($instanceId, 'UserID'), ['', $userId], true))) {
                 return (int)$instanceId;
             }
         }
 
         return 0;
-    }
-
-    private function ExtractVehicleIdFromState(
-        string $state
-    ): string {
-        if (
-            preg_match(
-                '/(?:vehicle|reauth|vehicle_access_reauth)_([0-9a-fA-F-]{36})_/',
-                $state,
-                $m
-            )
-        ) {
-            return $m[1];
-        }
-
-        return '';
     }
 
     private function HandleVehicleErrorWebhook(

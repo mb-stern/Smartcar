@@ -78,6 +78,12 @@ Weitere Anleitungen:
 
 ## Versionen
 
+**4.12** – 12.12.2026
+
+- Signaturprüfung für alle eingehenden Webhooks ergänzt. Smartcar-Connect-Rückrufe sind an einen einmaligen, zeitlich begrenzten Link gebunden. Zugriffstoken bleiben aus dem Debugprotokoll.
+- Fahrzeugsynchronisierung und Webhook-Aktualisierung korrigiert. Der Konfigurator lädt alle Seiten der Fahrzeugliste.
+- Verspätete Signale und fehlende Batteriekapazitäten werden zuverlässiger erkannt. Die Ladeleistung bleibt standardmäßig wie bisher in kW. Für Rohwerte in Watt gibt es eine Einstellung pro Fahrzeug.
+
 **4.11** – 08.12.2026
 
 - In der Fahrzeuginstanz unter **Aktionen → Batteriekapazität** lässt sich die nominale Batteriekapazität aus den von Smartcar gemeldeten Werten auswählen und setzen.

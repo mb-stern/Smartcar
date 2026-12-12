@@ -265,7 +265,7 @@ $v->parentResponder = static fn(string $json): string => 'invalid-json';
 $overview = invoke($v, 'GetWebhookOverviewFromParent');
 check(!$overview['success'] && $overview['error'] === 'Ungültige Antwort vom Splitter.', 'Malformed overview responses retain their distinct error result');
 
-// Power is always the raw kW value; the reported unit does not change it.
+// Existing vehicles keep their raw kW interpretation by default.
 $v = vehicle();
 signal($v, 'charge-wattage', ['value'=>6, 'unit'=>'watts']);
 $id = $v->GetIDForIdent('ChargeWattage');
@@ -288,7 +288,13 @@ $other = vehicle();
 signal($other, 'charge-power', ['value'=>8.5, 'unit'=>'watts']);
 check(value($other, 'ChargeWattage') === 8.5, 'Legacy charge-power signal is also directly treated as kW');
 $form = json_decode($v->GetConfigurationForm(), true, 512, JSON_THROW_ON_ERROR);
-check(!in_array('ChargePowerUnit', array_column($form['elements'], 'name'), true), 'Vehicle form no longer asks for a power-unit choice');
+$powerField = array_column($form['elements'], null, 'name')['ChargePowerInputUnit'];
+check(array_column($powerField['options'], 'value') === ['kW', 'W'], 'Vehicle form allows an explicit alternative for raw watts');
+$v->properties['ChargePowerInputUnit'] = 'W';
+signal($v, 'charge-wattage', ['value' => 6600, 'unit' => 'watts'], '2026-10-10T10:04:00Z');
+check(value($v, 'ChargeWattage') === 6.6, 'Explicit watt input converts to kW');
+signal($v, 'charge-wattage', ['value' => 6.6, 'unit' => 'kW'], '2026-10-10T10:05:00Z');
+check(value($v, 'ChargeWattage') === 6.6, 'Explicit kW is not divided even when raw watts are configured');
 
 $v = vehicle();
 signal($v, 'charge-timetocomplete', ['value'=>1359, 'unit'=>'min'], '2026-10-13T18:53:00Z');
@@ -826,5 +832,132 @@ check($v->RefreshBatteryCapacityOptions() === '' && $v->formFields['SimulatedBat
 TestTransport::$replies = [$settingReply(123.45), $batterySignalReply(['capacity' => 123.45, 'source' => 'APPLICATION'])];
 check($v->SetNominalBatteryCapacity(123.45) === 'Smartcar meldet jetzt 123,45 kWh.' && value($v, 'BatteryCapacity') === 123.45,
     'A simulated capacity outside the cached list can be set and read back');
+
+// A late signal must not replace current values when OEM timestamps are unavailable.
+$v = vehicle();
+$orderedSignal = static function (SmartcarVehicle $vehicle, int $value, array $meta, ?int $sequence): void {
+    $vehicle->ProcessWebhookSignals(json_encode([
+        'vehicleId' => 'vehicle-test',
+        'meta' => ['sequence' => $sequence],
+        'data' => ['signals' => [[
+            'code' => 'tractionbattery-stateofcharge',
+            'body' => ['value' => $value],
+            'meta' => $meta
+        ]]]
+    ], JSON_THROW_ON_ERROR));
+};
+$orderedSignal($v, 60, ['retrievedAt' => '2026-10-10T10:02:00Z'], 3);
+$orderedSignal($v, 55, ['retrievedAt' => '2026-10-10T10:01:00Z'], 2);
+check(value($v, 'BatteryLevel') === 60.0, 'An older retrieval does not override a signal without OEM time');
+$orderedSignal($v, 54, [], 2);
+check(value($v, 'BatteryLevel') === 60.0, 'Webhook sequence protects signals without comparable timestamps');
+
+signal($v, 'tractionbattery-nominalcapacity', ['capacity' => 75, 'source' => 'APPLICATION']);
+signal($v, 'tractionbattery-nominalcapacity', ['capacity' => null], '2026-10-10T10:02:00Z');
+$capacity = invoke($v, 'ReadBatteryCapacitySignal');
+check(array_key_exists('capacity', $capacity) && $capacity['capacity'] === null && !isset($capacity['source']),
+    'Explicit null clears current nominal capacity and its source in the cache');
+check(value($v, 'BatteryCapacity') === 75.0
+    && IPS_GetObject($v->GetIDForIdent('BatteryCapacity'))['ObjectName'] === 'Batteriekapazität (kein aktueller Wert)',
+    'Unavailable capacity keeps the last numeric entry and identifies it as stale');
+signal($v, 'tractionbattery-nominalcapacity', ['capacity' => 72, 'source' => 'APPLICATION'], '2026-10-10T10:03:00Z');
+check(value($v, 'BatteryCapacity') === 72.0
+    && IPS_GetObject($v->GetIDForIdent('BatteryCapacity'))['ObjectName'] === 'Batteriekapazität',
+    'A fresh nominal capacity removes the stale marker');
+
+$s = splitter();
+$connection = static fn(string $id, string $vehicleId, string $userId, array $permissions = []): array => [
+    'id' => $id,
+    'attributes' => ['vehicle' => ['mode' => 'live'], 'permissions' => $permissions],
+    'relationships' => [
+        'vehicle' => ['data' => ['id' => $vehicleId]],
+        'user' => ['data' => ['id' => $userId]]
+    ]
+];
+$reply = static fn(array $body, int $status = 200): array => [
+    'statusCode' => $status, 'headers' => [], 'body' => json_encode($body, JSON_THROW_ON_ERROR)
+];
+TestTransport::$requests = [];
+TestTransport::$replies = [
+    $reply(['data' => [$connection('conn-1', 'vehicle-test', 'user-test')], 'links' => ['next' => '/connections?page[number]=2']]),
+    $reply(['data' => [$connection('conn-2', 'vehicle-other', 'user-test')], 'links' => ['next' => null]])
+];
+check(array_column($s->LoadConnections(), 'connectionId') === ['conn-1', 'conn-2'], 'The configurator receives vehicle connections from all pages');
+check(str_contains(TestTransport::$requests[1]['url'], 'page%5Bnumber%5D=2'), 'The next page uses the documented page number');
+
+$s->properties['ApplicationID'] = 'application-test';
+$s->attributes['RedirectURI'] = 'https://example.invalid/hook/smartcar';
+$stateFromUrl = static function (string $url): string {
+    parse_str((string)parse_url($url, PHP_URL_QUERY), $params);
+    return $params['state'];
+};
+$state = $stateFromUrl($s->BuildConnectURL('live', ''));
+$context = invoke($s, 'ConsumeConnectState', $state);
+check(($context['vehicleId'] ?? null) === '' && ($context['expires'] ?? 0) > time(), 'A generated Connect state can be consumed');
+check(invoke($s, 'ConsumeConnectState', $state) === null, 'A Connect state can only be consumed once');
+$expired = $stateFromUrl($s->BuildConnectURL('live', ''));
+$states = json_decode($s->attributes['PendingConnectStates'], true);
+$states[$expired]['expires'] = time() - 1;
+$s->attributes['PendingConnectStates'] = json_encode($states);
+check(invoke($s, 'ConsumeConnectState', $expired) === null, 'An expired Connect link is rejected');
+
+$instances[910] = ['ConnectionID' => $s->InstanceID, 'VehicleID' => 'vehicle-test', 'UserID' => 'user-test', 'Permissions' => '[]'];
+$state = $stateFromUrl($s->BuildReauthURL('vehicle-test', ''));
+TestTransport::$replies = [$reply(['data' => [$connection('conn-1', 'vehicle-test', 'user-test', ['control_charge'])]])];
+TestTransport::$requests = [];
+$_GET = ['vehicle_id' => 'vehicle-test', 'state' => $state];
+ob_start();
+invoke($s, 'HandleConnectRedirect');
+$callback = ob_get_clean();
+check(str_contains($callback, 'aktualisiert') && http_response_code() === 200 && IPS_GetProperty(910, 'Permissions') === '["control_charge"]'
+    && $instances[910]['applied'], 'A valid targeted reauthorization applies new permissions to its vehicle instance');
+check(array_column(TestTransport::$requests, 'method') === ['GET']
+    && str_contains(TestTransport::$requests[0]['url'], 'filter%5BvehicleId%5D=vehicle-test'), 'Reauthorization uses the scoped connection list and leaves subscriptions active');
+$_GET = [];
+
+$s->properties['ManagementToken'] = 'fixture-signing-key';
+$announcement = json_encode([
+    'eventType' => 'VEHICLE_STATE',
+    'data' => ['vehicle' => ['id' => 'vehicle-test'], 'user' => ['id' => 'user-test'], 'triggers' => [['type' => 'FIRST_DELIVERY']]],
+    'meta' => ['sequence' => 10]
+], JSON_THROW_ON_ERROR);
+TestTransport::$requests = [];
+ob_start();
+invoke($s, 'HandleWebhookPost', $announcement);
+$reject = ob_get_clean();
+check($reject === 'Unauthorized' && http_response_code() === 401 && TestTransport::$requests === [],
+    'Unsigned requests are rejected before processing');
+
+$_SERVER['HTTP_SC_SIGNATURE'] = hash_hmac('sha256', $announcement, 'fixture-signing-key');
+TestTransport::$requests = [];
+ob_start();
+invoke($s, 'HandleWebhookPost', $announcement);
+$ack = ob_get_clean();
+check($ack === 'ok' && $s->timerIntervals['ConnectionRefreshTimer'] === 1000 && TestTransport::$requests === [],
+    'The first authenticated event is acknowledged before any connection requests');
+check(end($deliveries) === 910, 'Authenticated vehicle events reach the corresponding child');
+$verify = json_encode(['eventType' => 'VERIFY', 'data' => ['challenge' => 'fixture-challenge']], JSON_THROW_ON_ERROR);
+$_SERVER['HTTP_SC_SIGNATURE'] = hash_hmac('sha256', $verify, 'fixture-signing-key');
+ob_start();
+invoke($s, 'HandleWebhookPost', $verify);
+$verification = json_decode(ob_get_clean(), true);
+check(http_response_code() === 200 && $verification['challenge'] === hash_hmac('sha256', 'fixture-challenge', 'fixture-signing-key'),
+    'A signed verification event still receives the documented challenge response');
+unset($_SERVER['HTTP_SC_SIGNATURE']);
+
+TestTransport::$requests = [];
+TestTransport::$replies = [$reply(['data' => [['id' => 'subscription-test']]])];
+$result = json_decode($s->ForwardData(json_encode([
+    'Command' => 'ReloadWebhook', 'VehicleID' => 'vehicle-test', 'UserID' => 'user-test', 'WebhookID' => 'hook-test'
+], JSON_THROW_ON_ERROR)), true);
+check($result['success'] && array_column(TestTransport::$requests, 'method') === ['GET'],
+    'Refreshing an active subscription performs no destructive request');
+
+$s->properties['ClientID'] = 'fixture-client';
+$s->properties['ClientSecret'] = 'fixture-secret';
+$token = 'fixture-access-token';
+TestTransport::$replies = [$reply(['access_token' => $token, 'expires_in' => 3600])];
+check($s->RequestApplicationAccessToken() && $s->attributes['ApplicationAccessToken'] === $token
+    && !str_contains(json_encode($s->debug), $token), 'Token refresh stores the token without logging it');
 
 echo "$checks checks passed; 93 official signal examples and 12 command contracts exercised. No live API calls.\n";
