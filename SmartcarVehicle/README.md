@@ -88,7 +88,9 @@ Die **Fahrtrichtung** wird mit dem Gradzeichen und einer Nachkommastelle angezei
 
 ### Ladeleistung
 
-Die Rohwerte von `charge-wattage` und `charge-power` werden standardmäßig wie bisher direkt als kW angezeigt. Einige Fahrzeuge liefern diese Werte mit der Kennzeichnung `watts`, obwohl der Zahlenwert bereits in kW vorliegt. Liefert Smartcar für dein Fahrzeug tatsächlich Watt, wähle in der Fahrzeuginstanz unter **Einheit des Ladeleistungs-Rohwerts** die Option **W (in kW umrechnen)**. Ausdrücklich als kW gekennzeichnete Werte bleiben auch mit dieser Einstellung unverändert.
+Bei `charge-wattage` und `charge-power` zeigt das Modul die Ladeleistung automatisch in kW an. Ab einem Betrag von 1.000 teilt es den Rohwert durch 1.000, sofern Smartcar ihn nicht ausdrücklich als kW kennzeichnet. So ergeben sowohl `11.9` als auch `11900` mit der Kennzeichnung `watts` eine Anzeige von 11,9 kW.
+
+Einige Fahrzeuge melden kW-Werte mit der Kennzeichnung `watts`. Damit auch beim Schnellladen die bisherige Anzeige erhalten bleibt, behandelt das Modul kleinere Beträge weiterhin als kW. Echte Wattwerte unter 1.000 W können dadurch zu hoch angezeigt werden.
 
 Das Debug-Protokoll `WebhookVehicle/Ladedaten` enthält für Ladeleistung und Restdauer den Rohwert, die Signalzeitstempel, die Anzeigeeinheit kW sowie erwartete und gespeicherte Variablenwerte. Es zeigt auch, ob ein älterer OEM-Datenstand vorliegt, eine Checkbox deaktiviert ist oder der bestehende Variablentyp nicht passt.
 

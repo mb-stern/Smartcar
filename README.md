@@ -82,7 +82,7 @@ Weitere Anleitungen:
 
 - Signaturprüfung für alle eingehenden Webhooks ergänzt. Smartcar-Connect-Rückrufe sind an einen einmaligen, zeitlich begrenzten Link gebunden. Zugriffstoken bleiben aus dem Debugprotokoll.
 - Fahrzeugsynchronisierung und Webhook-Aktualisierung korrigiert. Der Konfigurator lädt alle Seiten der Fahrzeugliste.
-- Verspätete Signale und fehlende Batteriekapazitäten werden zuverlässiger erkannt. Die Ladeleistung bleibt standardmäßig wie bisher in kW. Für Rohwerte in Watt gibt es eine Einstellung pro Fahrzeug.
+- Verspätete Signale und fehlende Batteriekapazitäten werden zuverlässiger erkannt. Das Modul erkennt Ladeleistungen in Watt ab 1.000 automatisch und zeigt sie in kW an.
 
 **4.11** – 08.12.2026
 

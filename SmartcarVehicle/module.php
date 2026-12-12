@@ -19,7 +19,6 @@ class SmartcarVehicle extends IPSModuleStrict
     $this->RegisterPropertyString('Permissions', '[]');
     $this->RegisterPropertyBoolean('ShowOEMUpdatedAtVariables', false);
     $this->RegisterPropertyString('VariableSelection', '[]');
-    $this->RegisterPropertyString('ChargePowerInputUnit', 'kW');
     $this->RegisterAttributeString('DiscoveredVariables', '{}');
     $this->RegisterAttributeString('SignalCompatibility', '{}');
     $this->RegisterAttributeString('LastSuccessfulSignalPayloads', '{}');
@@ -447,15 +446,6 @@ class SmartcarVehicle extends IPSModuleStrict
                     'type' => 'CheckBox',
                     'name' => 'ShowOEMUpdatedAtVariables',
                     'caption' => 'OEM-Aktualisierungszeit je Signal als zusätzliche Variable anzeigen'
-                ],
-                [
-                    'type' => 'Select',
-                    'name' => 'ChargePowerInputUnit',
-                    'caption' => 'Einheit des Ladeleistungs-Rohwerts',
-                    'options' => [
-                        ['caption' => 'kW (bisherige Anzeige)', 'value' => 'kW'],
-                        ['caption' => 'W (in kW umrechnen)', 'value' => 'W']
-                    ]
                 ],
                 [
                     'type' => 'List',
@@ -2765,7 +2755,8 @@ class SmartcarVehicle extends IPSModuleStrict
         if (!is_numeric($value) || !is_finite((float)$value)) {
             return null;
         }
-        if ($this->ReadPropertyString('ChargePowerInputUnit') === 'W'
+        // Some vehicles label kW as watts. Keep plausible kW values unchanged.
+        if (abs((float)$value) >= 1000
             && !in_array(strtolower(trim((string)($body['unit'] ?? ''))), ['kw', 'kilowatt', 'kilowatts'], true)) {
             return (float)$value / 1000;
         }

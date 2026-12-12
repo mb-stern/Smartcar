@@ -288,13 +288,17 @@ $other = vehicle();
 signal($other, 'charge-power', ['value'=>8.5, 'unit'=>'watts']);
 check(value($other, 'ChargeWattage') === 8.5, 'Legacy charge-power signal is also directly treated as kW');
 $form = json_decode($v->GetConfigurationForm(), true, 512, JSON_THROW_ON_ERROR);
-$powerField = array_column($form['elements'], null, 'name')['ChargePowerInputUnit'];
-check(array_column($powerField['options'], 'value') === ['kW', 'W'], 'Vehicle form allows an explicit alternative for raw watts');
-$v->properties['ChargePowerInputUnit'] = 'W';
-signal($v, 'charge-wattage', ['value' => 6600, 'unit' => 'watts'], '2026-10-10T10:04:00Z');
-check(value($v, 'ChargeWattage') === 6.6, 'Explicit watt input converts to kW');
-signal($v, 'charge-wattage', ['value' => 6.6, 'unit' => 'kW'], '2026-10-10T10:05:00Z');
-check(value($v, 'ChargeWattage') === 6.6, 'Explicit kW is not divided even when raw watts are configured');
+check(!in_array('ChargePowerInputUnit', array_column($form['elements'], 'name'), true), 'Power detection needs no configuration');
+foreach (['charge-wattage', 'charge-power'] as $key) {
+    foreach ([[11.9, 'watts', 11.9], [11900, 'watts', 11.9], [6600, '', 6.6], [350, 'W', 350.0],
+              [999, 'watts', 999.0], [1000, 'W', 1.0], [1000, 'kW', 1000.0], [0, 'W', 0.0]] as [$raw, $unit, $expected]) {
+        $other = vehicle();
+        signal($other, $key, ['value' => $raw, 'unit' => $unit]);
+        check(value($other, 'ChargeWattage') === $expected, "$key converts $raw $unit to $expected kW");
+        $other->ApplyChanges();
+        check(value($other, 'ChargeWattage') === $expected, "$key restores $raw $unit correctly from cache");
+    }
+}
 
 $v = vehicle();
 signal($v, 'charge-timetocomplete', ['value'=>1359, 'unit'=>'min'], '2026-10-13T18:53:00Z');
